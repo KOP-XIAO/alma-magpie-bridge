@@ -4,7 +4,7 @@
 // Browser or the independent floating window, and supports one-click updates.
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -257,8 +257,18 @@ export async function activate(context, chooseWindow, services = {}) {
     try { return realpathSync(raw); } catch { return raw; }
   };
 
+  const ensureExecutableCli = () => {
+    try {
+      const cli = join(pluginRoot, "bin", "alma-magpie.mjs");
+      if (!existsSync(cli)) return;
+      const mode = statSync(cli).mode;
+      if ((mode & 0o111) !== 0o111) chmodSync(cli, 0o755);
+    } catch { /* ignore read-only directories or non-POSIX fs */ }
+  };
+
   const ensureBridgeRuntimeOnce = async () => {
     if (disposed || services.manageBridge === false) return;
+    ensureExecutableCli();
     const url = getBridgeUrl();
     const target = parseLocalBridgeTarget(url);
     if (!target) return;
