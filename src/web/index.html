@@ -52,26 +52,29 @@
 
     /* The GPUI mod estimates text widths. Let the browser reserve the real
        timestamp width before fitting the agent, account, and route labels. */
-    [id^="req-row-"] > :first-child:has(> [id^="req-dot-"]) > :is(:nth-child(2), :nth-child(n+4):not(:nth-last-child(-n+3))) {
+    [data-magpie-role="req-label"],
+    [data-magpie-role="req-agent"],
+    [data-magpie-role="req-account"],
+    [data-magpie-role="req-badge"] {
       flex-shrink: 1 !important;
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
-    /* Eight children means both the account and route badge are present.
-       Let the badge give up space before truncating the short names. */
-    [id^="req-row-"] > :first-child:has(> [id^="req-dot-"]:nth-child(7)) > :nth-child(2) {
+    /* When both account and route badge are present, let the badge give up
+       space before truncating the short agent and account labels. */
+    [data-magpie-role="req-header"]:has(> [data-magpie-role="req-badge"]) > [data-magpie-role="req-agent"] {
       flex-shrink: 0 !important;
       max-width: 19%;
     }
 
-    [id^="req-row-"] > :first-child:has(> [id^="req-dot-"]:nth-child(7)) > :nth-child(4) {
+    [data-magpie-role="req-header"]:has(> [data-magpie-role="req-badge"]) > [data-magpie-role="req-account"] {
       flex-shrink: 0 !important;
       max-width: 23%;
     }
 
-    [id^="req-row-"] > :first-child > [id^="req-dot-"] + :last-child {
+    [data-magpie-role="req-time"] {
       flex: 0 0 auto !important;
       white-space: nowrap;
     }
@@ -80,7 +83,7 @@
       max-height: min(360px, 32cqh) !important;
     }
 
-    #quota-body + div { pointer-events: none; }
+    .gpui-scrollbar { pointer-events: none; }
 
     #quota-summary-clip {
       overflow-x: auto !important;
@@ -98,8 +101,7 @@
         flex-wrap: wrap;
       }
 
-      [id^="quota-prov-hdr-"] > :nth-child(3),
-      [id^="quota-acct-hdr-"] > :nth-child(3) {
+      [data-magpie-role="quota-title"] {
         min-width: 64px !important;
       }
     }

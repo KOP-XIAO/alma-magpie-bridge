@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -9,10 +9,30 @@ const exec = promisify(execFile);
 const defaultCache = join(homedir(), 'Library', 'Caches', 'org.alma-magpie.MenuPicker');
 let pending;
 
+const VALID_SELECTIONS = new Set([
+  'sidebar',
+  'floating',
+  'close-floating',
+  'demo-floating',
+  'start-bridge',
+  'open-logs',
+]);
+
 async function readPickerSource() {
   try { return await readFile(new URL('./MenuPicker.swift', import.meta.url)); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   return readFile(new URL('../native/MenuPicker.swift', import.meta.url));
+}
+
+async function pruneOldBuilds(cacheDir, keepDigest) {
+  try {
+    const entries = await readdir(cacheDir);
+    await Promise.all(
+      entries
+        .filter((name) => /^[0-9a-f]{16}$/i.test(name) && name !== keepDigest)
+        .map((name) => rm(join(cacheDir, name), { recursive: true, force: true }).catch(() => {}))
+    );
+  } catch { /* ignore cache cleanup errors */ }
 }
 
 export async function buildMenuPicker(cacheDir = defaultCache) {
@@ -34,30 +54,32 @@ export async function buildMenuPicker(cacheDir = defaultCache) {
       throw new Error(`Could not build the Magpie chooser. Install Xcode Command Line Tools (xcode-select --install) and retry. ${error.stderr || error.message}`);
     }
     await rename(output, executable);
+    await pruneOldBuilds(cacheDir, digest);
     return executable;
   } finally { await rm(staging, { recursive: true, force: true }); }
 }
 
-async function showMenu(signal) {
+async function showMenu({ signal, floatingOpen = false, bridgeOffline = false } = {}) {
   if (signal?.aborted) return null;
   if (process.platform !== 'darwin') throw new Error('The Magpie chooser requires macOS.');
   const executable = await buildMenuPicker();
   if (signal?.aborted) return null;
+  const args = [];
+  if (floatingOpen) args.push('--floating-open');
+  if (bridgeOffline) args.push('--bridge-offline');
   let stdout;
-  try { ({ stdout } = await exec(executable, [], { signal })); }
+  try { ({ stdout } = await exec(executable, args, { signal })); }
   catch (error) {
     if (signal?.aborted) return null;
     throw new Error(`Could not open the Magpie chooser. ${error.stderr || error.message}`);
   }
-  switch (stdout.trim()) {
-    case '': return null;
-    case 'sidebar': return 'sidebar';
-    case 'floating': return 'floating';
-    default: throw new Error('The Magpie chooser returned an unknown selection.');
-  }
+  const choice = stdout.trim();
+  if (choice === '') return null;
+  if (VALID_SELECTIONS.has(choice)) return choice;
+  throw new Error('The Magpie chooser returned an unknown selection.');
 }
 
-export function pickMagpieView({ signal } = {}) {
-  pending ??= showMenu(signal).finally(() => { pending = undefined; });
+export function pickMagpieView({ signal, floatingOpen = false, bridgeOffline = false } = {}) {
+  pending ??= showMenu({ signal, floatingOpen, bridgeOffline }).finally(() => { pending = undefined; });
   return pending;
 }

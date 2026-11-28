@@ -36,7 +36,7 @@ Local **GPUI-to-DOM shim & loopback bridge** that renders unmodified [`herdr-mag
 
 Requires **Node.js >= 20**, **git**, **curl**, and **Alma** (plus **Magpie** gateway running locally or configured in `mods/routing/config.json`).
 
-The compact status menu and independent floating window need Apple Command Line Tools (`xcrun --find swiftc`). The plugin installer prebuilds the menu helper. If compilation is unavailable then, opening the menu retries. The floating window helper builds on first use.
+The compact status menu and independent floating window need Apple Command Line Tools (`xcrun --find swiftc`). `install-plugin` prebuilds both the menu helper and the floating window helper (`Magpie.app`); if Xcode Command Line Tools are installed later, opening either entry compiles automatically.
 
 ### One-line Install
 
@@ -80,7 +80,7 @@ alma-magpie install-service
    alma-magpie open
    alma-magpie pip
    ```
-   **Keep open in this chat** pins the dock for that conversation. Docking uses the Alma Accessibility helper; if it cannot identify the Browser control, open the Browser tab manually. The floating window has no top title bar. Drag the bottom grip to move the window. Use the red close button in the bottom right. The window stays visible while typing in the embedded Herdr tab and can be resized or closed independently. The initial width follows the Alma sidebar, the last measured width, or a 420-point fallback. The initial height extends from below the menu bar to just above the macOS Dock. An already open window keeps its manual size. The Browser toolbar's built-in PiP button continues to use Alma's own mirror.
+   **Keep open in this chat** pins the dock for that conversation. Docking uses the Alma Accessibility helper; if it cannot identify the Browser control, open the Browser tab manually. The floating window has no top title bar and remembers your moved/resized frame across launches (double-click the bottom bar to reset). Use the left pin button to toggle always-on-top, or the red close button (`⌘W` / `Esc`) in the bottom right (`⌘R` reloads the bridge view, and theme toggles synchronize automatically). The window stays visible while typing in the embedded Herdr tab. When no saved frame exists, the initial width follows the Alma sidebar, the last measured width, or a 420-point fallback, and initial height extends from below the menu bar to just above the macOS Dock. External links inside the panel open in your default browser. The Browser toolbar's built-in PiP button continues to use Alma's own mirror.
 
    For a native routing pane in the standalone Herdr app, select **Settings → Look → Layout → Magpie**, then **Routing**.
 3. To update `herdr-magpie` on a Mac without `herdr-app`:
@@ -95,18 +95,19 @@ alma-magpie install-service
 - `alma-magpie open [--port 3426] [--demo]`
 - `alma-magpie pip [--port 3426] [--demo]`
 - `alma-magpie sync-mod [--repo dorokuma/herdr-magpie] [--ref main] [--dest PATH]`
-- `alma-magpie install-service [--port 3426] [--mod-dir PATH] [--demo]`
+- `alma-magpie install-service [--port 3426] [--mod-dir PATH] [--magpie-url URL] [--demo]`
 - `alma-magpie uninstall-service`
 - `alma-magpie install-plugin`
+- `alma-magpie doctor [--port 3426] [--mod-dir PATH] [--json]`
 - `alma-magpie status [--port 3426]`
 
 ---
 
 ## Security Boundaries
 
-- **Loopback-only HTTP listener** (`127.0.0.1`) with strict `Host` validation (anti-DNS-rebinding).
-- **Per-process 256-bit CSRF token** injected at bootstrap (`X-Alma-Magpie-Token` required on all `POST /api/*` routes).
-- **Strict exec allowlist (`shell: false`)**: `providers.json` discovery reads inside Node directly without a shell; `magpie` CLI invocations parse strictly quoted args and execute the `magpie` binary directly; `curl` permits `http(s)://` URLs and safe `-o /dev/null` only.
+- **Loopback-only HTTP listener** (`127.0.0.1`) with strict loopback `Host` and `Origin` validation (anti-DNS-rebinding & anti-cross-site probing) plus `Cross-Origin-Resource-Policy: same-origin` / `X-Content-Type-Options: nosniff`.
+- **Per-process 256-bit CSRF token** injected at bootstrap (`X-Alma-Magpie-Token` required on all `POST /api/*` routes); connected panels auto-reload via SSE `bootId` detection if the bridge restarts.
+- **Strict exec allowlist (`shell: false`)**: `providers.json` discovery reads inside Node directly without a shell; `magpie` CLI invocations parse strictly quoted args and execute the `magpie` binary directly; `curl` enforces an explicit flag/flag-value allowlist permitting `http(s)://` URLs and safe `-o /dev/null` only.
 - **Scoped file reads**: `readTextFile` is restricted to the resolved `mods/routing` directory.
 
 ---

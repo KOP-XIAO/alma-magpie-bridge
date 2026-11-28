@@ -1,7 +1,7 @@
 {
   "id": "alma-magpie-status",
   "name": "Magpie Routing Status",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Magpie routing status, docked Preview and an independent floating macOS window.",
   "author": {
     "name": "kopshawn"

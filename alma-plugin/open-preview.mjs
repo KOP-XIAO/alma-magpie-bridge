@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const exec = promisify(execFile);
 const readToolbar = ['cu', 'snap', 'com.yetone.alma', '--depth=6', '--all'];
-const dockVisible = tree => /^\s*e\d+\s+AXButton "(?:Focus mode \(full-width preview\)|Picture in Picture — float this browser tab on top so you can watch it anywhere)"\s*$/m.test(tree);
+const dockVisible = tree => /^\s*e\d+\s+AXButton "(?:Focus mode \(full-width preview\)|Picture in Picture — float this browser tab on top so you can watch it anywhere|专注模式[^"]*|画中画[^"]*)"\s*$/m.test(tree);
 
 function almaExecutable() {
   if (process.env.ALMA_BIN) return process.env.ALMA_BIN;
@@ -17,6 +17,15 @@ function almaExecutable() {
     try { accessSync(bin, constants.X_OK); return bin; } catch { /* Try next installation. */ }
   }
   return 'alma';
+}
+
+async function loadFloatingPanelModule() {
+  const target = new URL('./floating-panel.mjs', import.meta.url);
+  let mtime = '0';
+  try { mtime = String(Math.round(statSync(target).mtimeMs)); } catch { /* ignore */ }
+  const v = new URL(import.meta.url).searchParams.get('v') || '';
+  const cacheKey = v ? `${v}-${mtime}` : mtime;
+  return import(`./floating-panel.mjs?v=${encodeURIComponent(cacheKey)}`);
 }
 
 // An offscreen Alma webview can report desktop dimensions. Only measure a
@@ -35,7 +44,7 @@ const sizeCache = {
 
 function validSize(size) {
   return Number.isSafeInteger(size?.width) && size.width > 0 &&
-    Number.isSafeInteger(size.height) && size.height > 0;
+    Number.isSafeInteger(size?.height) && size.height > 0;
 }
 
 async function measureDock(run, origin, cache) {
@@ -49,23 +58,35 @@ async function measureDock(run, origin, cache) {
   } catch { /* The tab may have been closed or switched. */ }
 }
 
-export async function openPreview(baseUrl, { pip = false, demo = false } = {}, run, services = {}) {
+export async function openPreview(baseUrl, { pip = false, demo = false, action, resetFrame } = {}, run, services = {}) {
   const url = new URL(baseUrl);
   if (demo) url.searchParams.set('demo', '1');
   url.searchParams.delete('pip'); // The standalone webview lays out at its actual size.
   const bin = almaExecutable();
-  run ??= async args => (await exec(bin, args, { timeout: 5000, maxBuffer: 4 * 1024 * 1024 })).stdout;
+  run ??= async (args, opts = {}) => (
+    await exec(bin, args, { timeout: opts.timeout ?? 5000, maxBuffer: 4 * 1024 * 1024 })
+  ).stdout;
   const cache = services.cache ?? sizeCache;
   if (pip) {
+    const openPanel = services.openPanel ?? (await loadFloatingPanelModule()).openFloatingPanel;
+    if (action === 'close') {
+      await openPanel(url.href, { action: 'close' });
+      return;
+    }
     let size;
     try {
-      if (dockVisible(await run(readToolbar))) size = await measureDock(run, url.origin, cache);
+      // Bound AX tree sniffing sharply so large Alma menus cannot stall opening the float.
+      if (dockVisible(await run(readToolbar, { timeout: 1200 }))) size = await measureDock(run, url.origin, cache);
     } catch { /* The independent window also works when Alma isn't running. */ }
     if (!size) {
       try { size = await cache.get(); } catch { /* First launch on this Mac. */ }
     }
-    const openPanel = services.openPanel ?? (await import('./floating-panel.mjs?v=0.2.1')).openFloatingPanel;
-    await openPanel(url.href, validSize(size) ? size : {});
+    const panelOpts = {
+      ...(validSize(size) ? size : {}),
+      ...(action && action !== 'show' ? { action } : {}),
+      ...(resetFrame === true ? { resetFrame: true } : {}),
+    };
+    await openPanel(url.href, panelOpts);
     return;
   }
   const docked = await revealDock(run);
@@ -83,7 +104,7 @@ async function revealDock(run) {
   try {
     const tree = await run(readToolbar);
     if (dockVisible(tree)) return true;
-    const buttons = [...tree.matchAll(/^\s*(e\d+)\s+AXButton "Browser"\s*$/gm)];
+    const buttons = [...tree.matchAll(/^\s*(e\d+)\s+AXButton "(?:Browser|浏览器)"\s*$/gm)];
     if (buttons.length !== 1) return false;
     await run(['cu', 'click', buttons[0][1], '--strategy=ax']);
     for (let attempt = 0; attempt < 4; attempt++) {

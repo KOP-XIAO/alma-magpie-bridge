@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isLoopbackHostHeader,
+  isLoopbackOrigin,
   resolveMagpieProvidersPath,
   resolveModLocation,
   rewriteModImports,
@@ -16,6 +17,18 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(SRC_DIR, "web");
+const BRIDGE_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(path.dirname(SRC_DIR), "package.json"), "utf8")).version || "";
+  } catch (_) {
+    return "";
+  }
+})();
+
+const SECURITY_HEADERS = {
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "X-Content-Type-Options": "nosniff",
+};
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -58,6 +71,7 @@ function readJsonBody(req, limitBytes = 256 * 1024) {
 function sendJson(res, status, data) {
   const payload = JSON.stringify(data);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
   });
@@ -141,9 +155,12 @@ export function createBridgeServer(options = {}) {
   const demo = Boolean(options.demo);
   const magpieBaseUrl = options.magpieBaseUrl ? String(options.magpieBaseUrl).replace(/\/$/, "") : "";
   const sessionToken = crypto.randomBytes(32).toString("hex");
+  const bootId = crypto.randomUUID();
 
   const shared = new Map();
   const sseClients = new Set();
+  const recentNotifies = [];
+  let notifySeq = 0;
   let lastNotify = null;
   let watcher = null;
   let reloadTimer = null;
@@ -186,6 +203,11 @@ export function createBridgeServer(options = {}) {
       sendJson(res, 403, { error: "Non-loopback Host header rejected" });
       return;
     }
+    const originHdr = req.headers.origin;
+    if (originHdr !== undefined && !isLoopbackOrigin(originHdr)) {
+      sendJson(res, 403, { error: "Non-loopback Origin header rejected" });
+      return;
+    }
 
     const reqUrl = new URL(req.url || "/", `http://${hostHdr || "127.0.0.1"}`);
     const pathname = reqUrl.pathname;
@@ -206,6 +228,8 @@ export function createBridgeServer(options = {}) {
         } catch (_) { /* optional */ }
         const boot = {
           token: sessionToken,
+          bootId,
+          version: BRIDGE_VERSION,
           appHome,
           modDir,
           demo: demoOverride,
@@ -216,7 +240,12 @@ export function createBridgeServer(options = {}) {
           "__ALMA_MAGPIE_BOOT_JSON__",
           JSON.stringify(boot).replace(/</g, "\\u003c")
         );
-        res.writeHead(200, { "Content-Type": MIME_TYPES[".html"], "Cache-Control": "no-store" });
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "X-Frame-Options": "SAMEORIGIN",
+          "Content-Type": MIME_TYPES[".html"],
+          "Cache-Control": "no-store",
+        });
         res.end(html);
         return;
       }
@@ -233,7 +262,7 @@ export function createBridgeServer(options = {}) {
           return;
         }
         const content = await fs.promises.readFile(target, "utf8");
-        res.writeHead(200, { "Content-Type": MIME_TYPES[".mjs"], "Cache-Control": "no-store" });
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": MIME_TYPES[".mjs"], "Cache-Control": "no-store" });
         res.end(content);
         return;
       }
@@ -241,13 +270,19 @@ export function createBridgeServer(options = {}) {
       if (req.method === "GET" && pathname === "/mod/main.js") {
         const raw = await fs.promises.readFile(path.join(modDir, "main.js"), "utf8");
         const rewritten = rewriteModImports(raw);
-        res.writeHead(200, { "Content-Type": MIME_TYPES[".js"], "Cache-Control": "no-store" });
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": MIME_TYPES[".js"], "Cache-Control": "no-store" });
         res.end(rewritten);
         return;
       }
 
       if (req.method === "GET" && pathname.startsWith("/assets/mods/routing/")) {
-        const rel = decodeURIComponent(pathname.slice("/assets/mods/routing/".length));
+        let rel;
+        try {
+          rel = decodeURIComponent(pathname.slice("/assets/mods/routing/".length));
+        } catch (_) {
+          sendJson(res, 400, { error: "Malformed asset path" });
+          return;
+        }
         const base = path.resolve(modDir);
         const target = path.resolve(base, rel);
         if (!target.startsWith(`${base}${path.sep}`)) {
@@ -262,12 +297,13 @@ export function createBridgeServer(options = {}) {
         try {
           const data = await fs.promises.readFile(target);
           res.writeHead(200, {
+            ...SECURITY_HEADERS,
             "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
             "Cache-Control": "public, max-age=30",
           });
           res.end(data);
         } catch (_) {
-          res.writeHead(404, { "Content-Type": MIME_TYPES[".txt"], "Cache-Control": "no-store" });
+          res.writeHead(404, { ...SECURITY_HEADERS, "Content-Type": MIME_TYPES[".txt"], "Cache-Control": "no-store" });
           res.end("Not found");
         }
         return;
@@ -281,25 +317,33 @@ export function createBridgeServer(options = {}) {
         } catch (_) { /* ignore */ }
         sendJson(res, 200, {
           ok: true,
+          bootId,
+          version: BRIDGE_VERSION,
           modDir,
           appHome,
           demo,
           modMtime,
           shared: Object.fromEntries(shared.entries()),
           lastNotify,
+          notifySeq,
         });
         return;
       }
 
       if (req.method === "GET" && pathname === "/api/events") {
         res.writeHead(200, {
+          ...SECURITY_HEADERS,
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
         });
         res.write(`event: init\ndata: ${JSON.stringify({
           ok: true,
+          bootId,
+          version: BRIDGE_VERSION,
           shared: Object.fromEntries(shared.entries()),
+          lastNotify,
+          notifySeq,
           modDir,
           demo,
         })}\n\n`);
@@ -388,14 +432,18 @@ export function createBridgeServer(options = {}) {
       if (req.method === "POST" && pathname === "/api/notify") {
         if (!requireToken(req, res)) return;
         const body = await readJsonBody(req);
+        notifySeq += 1;
         lastNotify = {
+          seq: notifySeq,
           title: String(body.title || ""),
           body: String(body.body || ""),
           level: String(body.level || "info"),
           ts: Date.now(),
         };
+        recentNotifies.push(lastNotify);
+        if (recentNotifies.length > 20) recentNotifies.shift();
         broadcastEvent("notify", lastNotify);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true, seq: notifySeq });
         return;
       }
 
@@ -408,6 +456,7 @@ export function createBridgeServer(options = {}) {
   return {
     server,
     sessionToken,
+    bootId,
     modDir,
     appHome,
     async listen() {

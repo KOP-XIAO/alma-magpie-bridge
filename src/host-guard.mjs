@@ -183,23 +183,36 @@ export function validateExecRequest(cmd, args = []) {
   const list = Array.isArray(args) ? args.map((x) => String(x)) : [];
 
   if (binary === "curl") {
-    const blockedFlags = new Set(["-O", "-K", "--config", "-T", "--upload-file", "-D", "--dump-header"]);
+    const safeLongFlags = new Set(["--silent", "--show-error", "--fail", "--location", "--head"]);
     let urlCount = 0;
     for (let i = 0; i < list.length; i += 1) {
       const a = list[i];
-      if (blockedFlags.has(a)) {
-        return { kind: "blocked", reason: `Disallowed curl flag: ${a}` };
-      }
       if (a === "-o" || a === "--output") {
-        const target = list[i + 1];
+        const target = list[++i];
         if (target !== "/dev/null" && target !== "NUL") {
           return { kind: "blocked", reason: `Disallowed curl output target: ${target}` };
         }
-        i += 1;
         continue;
       }
-      if (a.startsWith("file://") || a.includes("@/")) {
-        return { kind: "blocked", reason: `Disallowed curl operand: ${a}` };
+      if (a === "--max-time" || a === "--connect-timeout") {
+        const secs = list[++i];
+        if (secs === undefined || !/^\d+(?:\.\d+)?$/.test(secs)) {
+          return { kind: "blocked", reason: `Invalid timeout value for ${a}: ${secs}` };
+        }
+        continue;
+      }
+      if (a === "-w" || a === "--write-out") {
+        const fmt = list[++i];
+        if (fmt === undefined || fmt.startsWith("@") || /file:\/\//i.test(fmt) || /[\r\n\0]/.test(fmt)) {
+          return { kind: "blocked", reason: `Disallowed curl write-out format: ${fmt}` };
+        }
+        continue;
+      }
+      if (a.startsWith("-")) {
+        if (/^-[sSfLIi]+$/.test(a) || safeLongFlags.has(a)) {
+          continue;
+        }
+        return { kind: "blocked", reason: `Disallowed curl flag: ${a}` };
       }
       if (/^https?:\/\//i.test(a)) {
         let parsed;
@@ -210,12 +223,9 @@ export function validateExecRequest(cmd, args = []) {
           return { kind: "blocked", reason: `Disallowed URL scheme: ${parsed.protocol}` };
         }
         urlCount += 1;
-      } else if (!a.startsWith("-") && i > 0) {
-        const prev = list[i - 1];
-        if (prev !== "--max-time" && prev !== "-w" && prev !== "-o" && prev !== "--output") {
-          return { kind: "blocked", reason: `Unexpected curl argument: ${a}` };
-        }
+        continue;
       }
+      return { kind: "blocked", reason: `Disallowed curl operand: ${a}` };
     }
     if (urlCount === 0) {
       return { kind: "blocked", reason: "curl requires an explicit http(s) URL" };
@@ -229,7 +239,7 @@ export function validateExecRequest(cmd, args = []) {
 
   if (binary === "sh" && list[0] === "-c" && typeof list[1] === "string") {
     const script = list[1];
-    if (script.includes("magpie/providers.json") && !script.includes("update") && !script.includes("rm ")) {
+    if (script.includes("magpie/providers.json") && /\bcat\b/.test(script) && !/\b(rm|mv|cp|tee|update)\b/.test(script)) {
       return { kind: "read_providers" };
     }
     const magpieArgs = parseSafeMagpieShellCommand(script);
@@ -257,4 +267,19 @@ export function isLoopbackHostHeader(hostHeader) {
   const h = String(hostHeader || "").trim().toLowerCase();
   if (!h) return false;
   return /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(h);
+}
+
+/**
+ * Validate that an Origin header points to a loopback HTTP(S) origin.
+ */
+export function isLoopbackOrigin(originHeader) {
+  const raw = String(originHeader || "").trim();
+  if (!raw || raw.toLowerCase() === "null") return false;
+  try {
+    const url = new URL(raw);
+    return (url.protocol === "http:" || url.protocol === "https:") &&
+      ["127.0.0.1", "localhost", "[::1]", "::1"].includes(url.hostname.toLowerCase());
+  } catch (_) {
+    return false;
+  }
 }

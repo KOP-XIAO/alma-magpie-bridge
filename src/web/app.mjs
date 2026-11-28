@@ -1,12 +1,23 @@
 import { mountView } from "/shim/gpui-kit.mjs";
-import { getThemeMode, setThemeMode, theme } from "/shim/herdr.mjs";
+import { getThemeMode, isDarkTheme, setThemeMode, theme } from "/shim/herdr.mjs";
 import Routing from "/mod/main.js";
+
+function syncNativeTheme(t) {
+  try {
+    window.webkit?.messageHandlers?.magpieTheme?.postMessage({
+      mode: getThemeMode(),
+      dark: isDarkTheme(),
+      surface: t.surface,
+    });
+  } catch (_) { /* ignore when outside native WKWebView */ }
+}
 
 function syncRootBackdrop() {
   const t = theme();
   document.documentElement.style.background = t.surface;
   document.body.style.background = t.surface;
   document.body.style.color = t.foreground;
+  syncNativeTheme(t);
 }
 
 function wireThemePill(scheduleRender) {
@@ -39,7 +50,16 @@ function wireThemePill(scheduleRender) {
 
 function connectHotReload() {
   if (typeof EventSource !== "function") return;
+  const knownBootId = globalThis.__ALMA_MAGPIE_BOOT__?.bootId || "";
   const es = new EventSource("/api/events");
+  es.addEventListener("init", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data || "{}");
+      if (knownBootId && payload.bootId && payload.bootId !== knownBootId) {
+        window.location.reload();
+      }
+    } catch (_) { /* ignore malformed init */ }
+  });
   es.addEventListener("reload", () => {
     window.location.reload();
   });

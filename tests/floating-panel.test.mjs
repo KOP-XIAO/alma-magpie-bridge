@@ -14,3 +14,13 @@ test('floating requests require a local bridge root', () => {
     assert.throws(() => makePanelRequest(url));
   }
 });
+
+test('floating requests encode optional toggle/close actions and frame resets cleanly', () => {
+  assert.deepEqual(makePanelRequest('http://127.0.0.1:3426/', { action: 'toggle', resetFrame: true }), {
+    url: 'http://127.0.0.1:3426/', action: 'toggle', resetFrame: true,
+  });
+  assert.deepEqual(makePanelRequest('http://127.0.0.1:3426/', { action: 'close' }), {
+    url: 'http://127.0.0.1:3426/', action: 'close',
+  });
+  assert.throws(() => makePanelRequest('http://127.0.0.1:3426/', { action: 'open' }));
+});

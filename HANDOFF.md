@@ -2,7 +2,7 @@
 
 ## 接手时先确认版本
 
-本文对应本地 0.2.4。完整源码应包括 `native/FloatingPanel.swift`、`alma-plugin/floating-panel.mjs`、`tests/plugin.test.mjs` 和本文。只有旧版 GitHub 克隆时，应先取得包含这些改动的版本再安装。跨设备只携带源码。另一台 Mac 使用自己的网关配置、Alma 登录和本地构建缓存。
+本文对应本地 0.3.0。完整源码应包括 `native/FloatingPanel.swift`、`native/MenuPicker.swift`、`alma-plugin/floating-panel.mjs`、`tests/plugin.test.mjs`、`scripts/ci-check.mjs` 和本文。只有旧版 GitHub 克隆时，应先取得包含这些改动的版本再安装。跨设备只携带源码。另一台 Mac 使用自己的网关配置、Alma 登录和本地构建缓存。
 
 ## 在另一台 Mac 从这份源码安装
 
@@ -18,10 +18,11 @@ npm test
 node bin/alma-magpie.mjs sync-mod
 node bin/alma-magpie.mjs install-plugin
 node bin/alma-magpie.mjs install-service
+node bin/alma-magpie.mjs doctor
 node bin/alma-magpie.mjs status
 ```
 
-在 Alma 的 **Settings → Plugins → Refresh** 刷新。插件应显示 **Magpie Routing Status 0.2.4**，Alma 聊天输入区只有一个 **Magpie** 插件入口。点击后在原生小菜单中可选择 **Sidebar** 或 **Floating Window**。使用这些项目内命令可直接运行当前工作副本；仓库根目录的 `install.sh` 会从其配置的远程源克隆或更新安装目录。在尚未发布本地修改时，远程一键安装会取得远程版本。LaunchAgent 记录安装时 Node 和 CLI 的绝对路径；移动目录或更换 Node 安装后重新运行 `install-service`。
+在 Alma 的 **Settings → Plugins → Refresh** 刷新。插件应显示 **Magpie Routing Status 0.3.0**，Alma 聊天输入区只有一个 **Magpie** 插件入口。点击后在原生小菜单中可选择 **Sidebar**、**Floating Window**（带勾选状态/关闭项）、**Demo Window**、**Start Bridge Service**（离线时）或 **View Bridge Logs**。使用这些项目内命令可直接运行当前工作副本；仓库根目录的 `install.sh` 会从其配置的远程源克隆或更新安装目录。在尚未发布本地修改时，远程一键安装会取得远程版本。LaunchAgent 记录安装时 Node 和 CLI 的绝对路径；移动目录或更换 Node 安装后重新运行 `install-service`。
 
 ## 界面及责任边界
 
@@ -35,11 +36,11 @@ node bin/alma-magpie.mjs status
 
 桥接服务用 `src/server.mjs` 提供本地网页并加载 upstream routing mod。`src/web/` 将其渲染为 DOM。默认 bridge 端口 3426，默认网关端口 3425。访问控制、命令校验和文件路径校验集中在 `src/host-guard.mjs` 及服务端；改动界面时遵循现有接口。
 
-独立浮窗的宽度跟随可见 Browser 或本机上次测得的宽度，回退为 420 点。初始高度按鼠标所在显示器的 `visibleFrame` 计算，顶部留 12 点，底部在 macOS Dock 上方留 6 点，适用于 Dock 位于其他边缘或自动隐藏的情况。底边高 22 点，中央可拖动，右下角红色 × 可关闭。已打开的窗口保留手工调节的尺寸。关闭窗口结束辅助程序，再次打开重新计算。只读的 AX 测量失败时仍可打开浮窗。`pip` 现在直接渲染网页，不会主动切换当前 Alma 标签。
+独立浮窗的宽度跟随可见 Browser 或本机上次测得的宽度，回退为 420 点；一旦用户手动拖动或缩放窗口，`UserDefaults` 会持久化窗口位置与尺寸并在多显示器变化时自动裁剪进可见区。无记录时的初始高度按鼠标所在显示器的 `visibleFrame` 计算，顶部留 12 点，底部在 macOS Dock 上方留 6 点，适用于 Dock 位于其他边缘或自动隐藏的情况。底边高 22 点，左侧带置顶图钉开关（默认置顶），中央可拖动、双击可重置默认位置尺寸，右下角红色 × 可关闭；窗口也支持 `Esc` 关闭和 `⌘R` 刷新，主题与网页 `#alma-theme-pill` 自动联动。外部链接通过系统默认浏览器打开。只读的 AX 测量在 `pip` 路径使用 1.2s 短超时，失败时迅速回退缓存打开浮窗。`pip` 直接渲染独立浮窗，不会主动切换当前 Alma 标签。
 
-## 插件热升级
+## 插件热升级与实时通知（0.3.0）
 
-Alma 的 Refresh 会重新导入插件入口，但 Node 可能继续复用相同 URL 的依赖模块。0.2.0 给入口导入的 `open-preview.mjs` 和它导入的 `floating-panel.mjs` 加了版本标识。以后更新这两个模块时同步调整导入标识和插件版本。升级验收应保留原 Alma 进程：先用 CLI 打开演示浮窗，再实际选择 **Magpie → Floating Window**，确认同一独立窗口切回本机实时路由。0.2.2 通过 `native/MenuPicker.swift` 展示原生图标菜单，`alma-plugin/menu-picker.mjs` 将这两个允许的选择或取消结果返回给插件。实点两种选项以验证其打开路径。只验证 CLI、按钮可见或设置页版本号，会漏掉旧的按钮处理逻辑。
+Alma 的 Refresh 会重新导入插件入口，但 Node 可能继续复用相同 URL 的依赖模块。0.3.0 不再手工维护静态 `?v=`，而是在 [alma-plugin/main.js](alma-plugin/main.js) 与 [alma-plugin/open-preview.mjs](alma-plugin/open-preview.mjs) 中动态拼接 `manifest.json` 版本号与模块 `mtimeMs`；同时插件优先订阅 `/api/events` SSE（按单调 `seq` 去重以防突发告警丢失），断线期间由 3 秒 `/api/status` 轮询无缝兜底。bridge 服务重启时，前端通过 `bootId` 变化与 `403` 自动重连新 `sessionToken`，升级新构建的 `Magpie.app` 前也会优雅停止旧 hash 的浮窗进程。升级验收应保留原 Alma 进程：先用 CLI 打开演示浮窗，再实际选择 **Magpie → Floating Window**，确认同一独立窗口切回本机实时路由；若刚升级完浮窗代码，确认新浮窗正常启动并显示最新底边图钉与主题联动。`install-plugin` 已同时预编译 `MenuPicker` 与 `FloatingPanel`，并在编译新版本后清理同级过期 hash 缓存。
 
 ## 文件落点
 
@@ -71,7 +72,7 @@ Alma 的 Refresh 会重新导入插件入口，但 Node 可能继续复用相同
 
 ## 本机实测（2026-11-28）
 
-在 Alma 0.4.1253 上，原生 PiP 可通过 macOS 辅助功能调整大小。屏幕窗口列表显示它与 Alma 主窗口同处 layer 0，主窗口可以排在 PiP 之前并将其遮挡。`AXRaise` 只改变当时的前后顺序。现有 Alma CLI 和可访问性窗口控件未提供持续浮动的层级开关。0.2.1 的菜单仅提供 Sidebar 和 Floating Window。后者使用无标题栏的独立窗口，网页下方保留 14 点拖动和关闭区域。初始网页内容尺寸匹配侧栏，窗口外框额外包含底边。浏览器工具栏内置 PiP 仍由 Alma 管理。本机 Settings → Plugins → Refresh 已从 0.2.0 刷新到 0.2.1。实点单个 Magpie 入口可见 Sidebar 和 Floating Window 两项。实选 Floating Window 后，已有的演示窗口在同一窗口编号下切换为实时数据，未调用 CLI 代替选择。0.2.1 的 20 项 Node 回归测试通过。用已安装 CLI 打开独立浮窗，实测网页内容为 299 × 746 点，加底部拖动区后窗口外框为 299 × 760 点，屏幕窗口层为 3。
+`Floating Panel` 最初 0.2.1 时使用 14 点底边（0.2.4 起底边调整为 22 点，0.3.0 增加了左侧置顶开关与双击重置）；在 Alma 0.4.1253 上，原生 PiP 可通过 macOS 辅助功能调整大小。屏幕窗口列表显示它与 Alma 主窗口同处 layer 0，主窗口可以排在 PiP 之前并将其遮挡。`AXRaise` 只改变当时的前后顺序。现有 Alma CLI 和可访问性窗口控件未提供持续浮动的层级开关。0.2.1 的菜单仅提供 Sidebar 和 Floating Window，后者使用无标题栏的独立窗口。初始网页内容尺寸匹配侧栏，窗口外框额外包含底边。浏览器工具栏内置 PiP 仍由 Alma 管理。本机 Settings → Plugins → Refresh 已从 0.2.0 刷新到 0.2.1。实点单个 Magpie 入口可见 Sidebar 和 Floating Window 两项。实选 Floating Window 后，已有的演示窗口在同一窗口编号下切换为实时数据，未调用 CLI 代替选择。0.2.1 的 20 项 Node 回归测试通过。用已安装 CLI 打开独立浮窗，当时（14 点底边）实测网页内容为 299 × 746 点，加底部拖动区后窗口外框为 299 × 760 点，屏幕窗口层为 3。
 
 **0.2.0 历史验证**
 

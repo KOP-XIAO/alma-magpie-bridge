@@ -190,6 +190,8 @@ test("rerenders retain tooltip position and release a removed hover target", () 
   mounted.renderOnce();
   const chip = container.root.childNodes[0];
   Object.defineProperty(chip, "isConnected", { get: () => Boolean(chip.parentNode) });
+  // Moving before entering or with an uninitialized pointer must not throw.
+  chip.listeners.pointermove[0]({ clientX: 100, clientY: 100 });
   chip.listeners.pointerenter[0]({ clientX: 180, clientY: 300 });
   assert.equal(tip.style.top, "314px");
   label = "Quota updated";
@@ -212,4 +214,35 @@ test("herdr.mjs exports window() without shadowing global __ALMA_MAGPIE_BOOT__",
     if (prev === undefined) delete globalThis.__ALMA_MAGPIE_BOOT__;
     else globalThis.__ALMA_MAGPIE_BOOT__ = prev;
   }
+});
+
+test("Scrollbar spacer is pointer-transparent and annotateSemanticRoles tags rows and quota titles", () => {
+  const sb = Scrollbar.vertical("quota-body").__vnodeData;
+  assert.equal(sb.className, "gpui-scrollbar");
+  assert.equal(sb.style.pointerEvents, "none");
+
+  const doc = makeMockDoc();
+  const tree = v_flex().id("root")
+    .child(h_flex().id("quota-prov-hdr-codex")
+      .child(div().child("▾"))
+      .child(div().flex_1().child("Codex")))
+    .child(h_flex()
+      .child(div().child("codex"))
+      .child(div().child("→"))
+      .child(div().child("acct-1"))
+      .child(div().border(1).bg("#111").child("gpt-5"))
+      .child(div().flex_1())
+      .child(div().id("req-dot-42"))
+      .child(div().child("12:34:56")));
+
+  const root = patchOne(null, tree, { notify: () => {} }, doc, null);
+  const provHdr = root.childNodes[0];
+  assert.equal(provHdr.childNodes[1].getAttribute("data-magpie-role"), "quota-title");
+
+  const reqHdr = root.childNodes[1];
+  assert.equal(reqHdr.getAttribute("data-magpie-role"), "req-header");
+  assert.equal(reqHdr.childNodes[0].getAttribute("data-magpie-role"), "req-agent");
+  assert.equal(reqHdr.childNodes[2].getAttribute("data-magpie-role"), "req-account");
+  assert.equal(reqHdr.childNodes[3].getAttribute("data-magpie-role"), "req-badge");
+  assert.equal(reqHdr.childNodes[6].getAttribute("data-magpie-role"), "req-time");
 });

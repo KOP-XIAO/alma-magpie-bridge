@@ -405,6 +405,7 @@ function ensureTooltipController(doc) {
   let activeTooltipEl = null;
   let pointer = null;
   const moveTip = () => {
+    if (!pointer) return;
     const pad = 12;
     const vw = doc.documentElement.clientWidth || 360;
     const vh = doc.documentElement.clientHeight || 600;
@@ -656,6 +657,72 @@ function patchChildList(parentEl, rawChildren, cx, doc, tipCtrl) {
     if (currentAt !== node) {
       parentEl.insertBefore(node, currentAt || null);
     }
+  }
+  annotateSemanticRoles(parentEl, newChildren, renderedNodes);
+}
+
+const CHILD_ROLES = new Set(["quota-title", "req-agent", "req-account", "req-badge", "req-label", "req-time"]);
+
+function annotateSemanticRoles(parentEl, newChildren, renderedNodes) {
+  for (const node of renderedNodes) {
+    if (node?.nodeType === 1 && CHILD_ROLES.has(node.getAttribute("data-magpie-role"))) {
+      node.removeAttribute("data-magpie-role");
+    }
+  }
+  const parentId = typeof parentEl.getAttribute === "function" ? (parentEl.getAttribute("id") || parentEl.id || "") : "";
+  if (parentId.startsWith("quota-prov-hdr-") || parentId.startsWith("quota-acct-hdr-")) {
+    for (let i = 0; i < newChildren.length; i += 1) {
+      const d = newChildren[i]?.__vnodeData || newChildren[i];
+      const node = renderedNodes[i];
+      if (node?.nodeType === 1 && d?.kind === "div" && d?.style?.flex === "1 1 0%") {
+        node.setAttribute("data-magpie-role", "quota-title");
+        break;
+      }
+    }
+  }
+  const dotIdx = newChildren.findIndex((c) => {
+    const d = c?.__vnodeData || c;
+    return typeof d?.id === "string" && d.id.startsWith("req-dot-");
+  });
+  if (dotIdx < 0) {
+    if (parentEl.getAttribute?.("data-magpie-role") === "req-header") {
+      parentEl.removeAttribute("data-magpie-role");
+    }
+    return;
+  }
+  parentEl.setAttribute("data-magpie-role", "req-header");
+  const timeNode = renderedNodes[dotIdx + 1];
+  if (timeNode?.nodeType === 1) {
+    timeNode.setAttribute("data-magpie-role", "req-time");
+  }
+  let spacerIdx = dotIdx;
+  for (let i = dotIdx - 1; i >= 0; i -= 1) {
+    const d = newChildren[i]?.__vnodeData || newChildren[i];
+    if (d?.kind === "div" && d?.style?.flex === "1 1 0%") {
+      spacerIdx = i;
+      break;
+    }
+  }
+  const labels = [];
+  let hasBadge = false;
+  for (let i = 0; i < spacerIdx; i += 1) {
+    const d = newChildren[i]?.__vnodeData || newChildren[i];
+    const node = renderedNodes[i];
+    if (node?.nodeType !== 1 || d?.kind !== "div") continue;
+    if (d.children?.length === 1 && String(d.children[0]) === "→") continue;
+    if (d.style?.borderStyle === "solid" || d.style?.borderWidth || d.style?.backgroundColor) {
+      node.setAttribute("data-magpie-role", "req-badge");
+      hasBadge = true;
+    } else {
+      labels.push(node);
+    }
+  }
+  if (hasBadge && labels.length >= 2) {
+    labels[0].setAttribute("data-magpie-role", "req-agent");
+    labels[1].setAttribute("data-magpie-role", "req-account");
+    for (const extra of labels.slice(2)) extra.setAttribute("data-magpie-role", "req-label");
+  } else {
+    for (const label of labels) label.setAttribute("data-magpie-role", "req-label");
   }
 }
 

@@ -1,25 +1,29 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { setImmediate as settle } from 'node:timers/promises';
 import { activate } from '../alma-plugin/main.js';
 
 const sample = (lastNotify, routing = {}) => Response.json({
   ok: true, lastNotify, shared: { 'routing.status': routing },
 });
-const alert = (ts, body = 'Alma → codex (499)') => ({
-  ts, level: 'error', title: 'Magpie Request Failed', body,
+const alert = (ts, body = 'Alma → codex (499)', extra = {}) => ({
+  ts, level: 'error', title: 'Magpie Request Failed', body, ...extra,
 });
 
-async function host(t, first) {
+async function host(t, first, extraServices = {}) {
   const buttons = [];
   const chooseWindow = t.mock.fn(async () => null);
   const showWarning = t.mock.fn();
   const execute = t.mock.fn();
+  const openPreview = t.mock.fn(async () => undefined);
+  const isFloatingPanelRunning = t.mock.fn(async () => false);
+  const exec = t.mock.fn(async () => ({ stdout: '', stderr: '' }));
   const interval = t.mock.method(globalThis, 'setInterval', () => undefined);
   const notifications = [];
   const commands = new Map();
   const settings = new Map();
-  const responses = [first];
+  const responses = Array.isArray(first) ? [...first] : [first];
   const fetch = t.mock.method(globalThis, 'fetch', async () => {
     assert.ok(responses.length, 'unexpected status request');
     return responses.shift();
@@ -43,12 +47,16 @@ async function host(t, first) {
       showWarning,
     },
   };
-  const plugin = await activate(context, chooseWindow);
+  const services = { openPreview, isFloatingPanelRunning, exec, ...extraServices };
+  const plugin = await activate(context, chooseWindow, services);
   t.after(() => plugin.dispose());
   await settle();
   const tick = interval.mock.calls[0].arguments[0];
   const poll = response => { responses.push(response); return tick(); };
-  return { plugin, buttons, commands, notifications, settings, tick, poll, fetch, chooseWindow, showWarning, execute };
+  return {
+    plugin, buttons, commands, notifications, settings, tick, poll, responses,
+    fetch, chooseWindow, showWarning, execute, openPreview, isFloatingPanelRunning, exec,
+  };
 }
 
 test('first successful sample establishes the alert baseline and repeats stay silent', async t => {
@@ -97,19 +105,24 @@ test('overlapping scheduled polls share one request and a disposed plugin ignore
   assert.equal(h.commands.size, 0);
 });
 
-test('the single Magpie button dispatches only the two native choices', async t => {
+test('the single Magpie button dispatches native and extended choices directly without prefix mismatch', async t => {
   const h = await host(t, sample(null));
   assert.deepEqual(h.buttons.map(b => [b.text, b.visible, b.command]), [
     ['● Magpie', true, 'alma-magpie-status.almaMagpie.menu'],
   ]);
+  for (const cmd of ['almaMagpie.open', 'almaMagpie.pip', 'almaMagpie.menu']) {
+    assert.ok(h.commands.has(`alma-magpie-status.${cmd}`));
+  }
   const menu = h.commands.get(h.buttons[0].command);
-  for (const picked of ['sidebar', 'floating', null, 'unrelated.command']) {
+  for (const picked of ['sidebar', 'floating', 'close-floating', 'demo-floating', null, 'unrelated.command']) {
     h.chooseWindow.mock.mockImplementationOnce(async () => picked);
     await menu();
   }
-  const routes = h.execute.mock.calls.map(call => call.arguments[0]);
-  assert.deepEqual(routes, ['almaMagpie.open', 'almaMagpie.pip']);
-  for (const route of routes) assert.ok(h.commands.has(`alma-magpie-status.${route}`));
+  assert.equal(h.execute.mock.callCount(), 0);
+  assert.deepEqual(
+    h.openPreview.mock.calls.map(c => c.arguments[1]),
+    [{}, { pip: true }, { pip: true, action: 'close' }, { pip: true, demo: true }]
+  );
   assert.equal(h.showWarning.mock.callCount(), 0);
 });
 
@@ -118,11 +131,11 @@ test('a failed native menu reports recovery and can be opened again', async t =>
   const menu = h.commands.get(h.buttons[0].command);
   h.chooseWindow.mock.mockImplementationOnce(async () => { throw new Error('Missing native helper'); });
   await menu();
-  assert.equal(h.execute.mock.callCount(), 0);
+  assert.equal(h.openPreview.mock.callCount(), 0);
   assert.match(h.showWarning.mock.calls[0].arguments[0], /command palette.*Missing native helper/);
   h.chooseWindow.mock.mockImplementationOnce(async () => 'sidebar');
   await menu();
-  assert.deepEqual(h.execute.mock.calls[0].arguments, ['almaMagpie.open']);
+  assert.deepEqual(h.openPreview.mock.calls[0].arguments[1], {});
 });
 
 test('repeated clicks open one menu and a late choice after disposal is ignored', async t => {
@@ -132,6 +145,7 @@ test('repeated clicks open one menu and a late choice after disposal is ignored'
   h.chooseWindow.mock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
   const pending = menu();
   await menu();
+  await settle();
   assert.equal(h.chooseWindow.mock.callCount(), 1);
   const { signal } = h.chooseWindow.mock.calls[0].arguments[0];
   assert.equal(signal.aborted, false);
@@ -139,5 +153,56 @@ test('repeated clicks open one menu and a late choice after disposal is ignored'
   assert.equal(signal.aborted, true);
   finish('floating');
   await pending;
-  assert.equal(h.execute.mock.callCount(), 0);
+  assert.equal(h.openPreview.mock.callCount(), 0);
+});
+
+test('SSE updates status immediately and sequential notifications deliver burst alerts without loss', async t => {
+  const firstStatus = Response.json({
+    ok: true,
+    bootId: 'boot-1',
+    lastNotify: null,
+    shared: { 'routing.status': { active: 0 } },
+  });
+  let streamCtrl;
+  const openStream = new Response(new ReadableStream({
+    start(ctrl) {
+      streamCtrl = ctrl;
+      ctrl.enqueue(new TextEncoder().encode(
+        `event: init\ndata: ${JSON.stringify({ ok: true, bootId: 'boot-1', shared: { 'routing.status': { active: 0 } }, lastNotify: alert(1, 'Initial silent', { seq: 1 }) })}\n\n`
+      ));
+    },
+  }), { status: 200 });
+
+  const h = await host(t, [firstStatus, openStream]);
+  await settle();
+
+  // While SSE is active, polling tick skips redundant /api/status fetches
+  await h.tick();
+  assert.equal(h.fetch.mock.callCount(), 2);
+
+  streamCtrl.enqueue(new TextEncoder().encode([
+    `event: shared\ndata: ${JSON.stringify({ key: 'routing.status', value: { active: 3 } })}\n\n`,
+    `event: notify\ndata: ${JSON.stringify(alert(2, 'Burst 1', { seq: 2 }))}\n\n`,
+    `event: notify\ndata: ${JSON.stringify(alert(2, 'Burst 2', { seq: 3 }))}\n\n`,
+    `event: notify\ndata: ${JSON.stringify(alert(2, 'Duplicate seq', { seq: 3 }))}\n\n`,
+  ].join('')));
+  await settle();
+  await settle();
+
+  assert.equal(h.buttons[0].text, '◉ Magpie (3)');
+  assert.deepEqual(h.notifications.map(n => n.message), [
+    'Magpie Request Failed: Burst 1',
+    'Magpie Request Failed: Burst 2',
+  ]);
+});
+
+test('package.json matches manifest.json version and plugin imports contain no hardcoded ?v=0.* tags', () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const manifest = JSON.parse(fs.readFileSync(new URL('../alma-plugin/manifest.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.version, manifest.version);
+  for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
+    if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;
+    const src = fs.readFileSync(new URL(`../alma-plugin/${name}`, import.meta.url), 'utf8');
+    assert.equal(/\?v=0\./.test(src), false, `Found hardcoded version tag in alma-plugin/${name}`);
+  }
 });

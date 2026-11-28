@@ -2,9 +2,31 @@ import AppKit
 
 private final class MenuPicker: NSObject {
     private(set) var selection: String?
+    private let floatingOpen: Bool
+    private let bridgeOffline: Bool
+
+    init(arguments: [String]) {
+        self.floatingOpen = arguments.contains("--floating-open")
+        self.bridgeOffline = arguments.contains("--bridge-offline")
+    }
 
     @objc private func choose(_ sender: NSMenuItem) {
         selection = sender.representedObject as? String
+    }
+
+    private func makeItem(title: String, symbol: String, value: String, checked: Bool = false) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(choose(_:)), keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 16, weight: .regular))
+        // macOS 27 hides menu images by default. Use its public image-visibility
+        // property through KVC so the helper also builds with earlier SDKs.
+        if item.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
+            item.setValue(1, forKey: "preferredImageVisibility") // NSMenuItem.ImageVisibility.visible
+        }
+        if checked { item.state = .on }
+        item.representedObject = value
+        item.target = self
+        return item
     }
 
     func present() throws {
@@ -14,21 +36,22 @@ private final class MenuPicker: NSObject {
         }
         let menu = NSMenu(title: "Magpie")
         menu.autoenablesItems = false
-        menu.minimumWidth = 184
+        menu.minimumWidth = 200
         menu.font = .menuFont(ofSize: 14)
-        for (title, symbol, value) in [("Sidebar", "sidebar.right", "sidebar"), ("Floating Window", "pip", "floating")] {
-            let item = NSMenuItem(title: title, action: #selector(choose(_:)), keyEquivalent: "")
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 16, weight: .regular))
-            // macOS 27 hides menu images by default. Use its public image-visibility
-            // property through KVC so the helper also builds with earlier SDKs.
-            if item.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
-                item.setValue(1, forKey: "preferredImageVisibility") // NSMenuItem.ImageVisibility.visible
-            }
-            item.representedObject = value
-            item.target = self
-            menu.addItem(item)
+
+        menu.addItem(makeItem(title: "Sidebar", symbol: "sidebar.right", value: "sidebar"))
+        menu.addItem(makeItem(title: "Floating Window", symbol: "pip", value: "floating", checked: floatingOpen))
+        menu.addItem(.separator())
+
+        if floatingOpen {
+            menu.addItem(makeItem(title: "Close Floating Window", symbol: "xmark.circle", value: "close-floating"))
         }
+        menu.addItem(makeItem(title: "Demo Window", symbol: "play.rectangle", value: "demo-floating"))
+        if bridgeOffline {
+            menu.addItem(makeItem(title: "Start Bridge Service", symbol: "arrow.clockwise.circle", value: "start-bridge"))
+        }
+        menu.addItem(makeItem(title: "View Bridge Logs", symbol: "doc.text", value: "open-logs"))
+
         // popUp interprets this point as the menu's upper corner in screen coordinates.
         let visible = screen.visibleFrame
         let size = menu.size
@@ -41,7 +64,7 @@ private final class MenuPicker: NSObject {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 app.finishLaunching()
-private let picker = MenuPicker()
+private let picker = MenuPicker(arguments: CommandLine.arguments)
 do {
     try picker.present()
     if let choice = picker.selection { print(choice) }

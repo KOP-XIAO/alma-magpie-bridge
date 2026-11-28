@@ -44,15 +44,18 @@ export function setThemeMode(mode) {
   } catch (_) { /* ignore */ }
 }
 
-export function theme() {
+export function isDarkTheme() {
   const mode = getThemeMode();
-  let dark = true;
-  if (mode === "light") dark = false;
-  else if (mode === "dark") dark = true;
-  else if (typeof globalThis.matchMedia === "function") {
-    dark = globalThis.matchMedia("(prefers-color-scheme: dark)").matches;
+  if (mode === "light") return false;
+  if (mode === "dark") return true;
+  if (typeof globalThis.matchMedia === "function") {
+    return globalThis.matchMedia("(prefers-color-scheme: dark)").matches;
   }
-  return dark ? DARK_THEME : LIGHT_THEME;
+  return true;
+}
+
+export function theme() {
+  return isDarkTheme() ? DARK_THEME : LIGHT_THEME;
 }
 
 export function settings() {
@@ -68,6 +71,18 @@ function hostWindow() {
 }
 
 export { hostWindow as window };
+
+function triggerTokenReload() {
+  if (typeof window === "undefined" || typeof window.location?.reload !== "function") return;
+  try {
+    const key = "almaMagpie.lastTokenReload";
+    const now = Date.now();
+    const prev = Number(globalThis.sessionStorage?.getItem(key) || 0);
+    if (now - prev < 5000) return;
+    globalThis.sessionStorage?.setItem(key, String(now));
+  } catch (_) { /* ignore storage restrictions */ }
+  window.location.reload();
+}
 
 async function apiPost(endpoint, payload, timeoutMs = 30000) {
   const boot = getBoot();
@@ -85,6 +100,9 @@ async function apiPost(endpoint, payload, timeoutMs = 30000) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
+      if (res.status === 403 && String(data.error || "").includes("session token")) {
+        triggerTokenReload();
+      }
       throw new Error(data.error || `HTTP ${res.status}`);
     }
     return data;

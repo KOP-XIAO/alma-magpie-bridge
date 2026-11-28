@@ -69,3 +69,17 @@ test('Herdr or a closed sidebar uses the last measured size without navigating A
     assert.deepEqual(calls.map(a => a[1]), ['snap']);
   }
 });
+
+test('closing the floating window skips AX inspection and supports Chinese Alma AX controls', async () => {
+  let closePayload;
+  const { run, calls } = fakeAlma('e10  AXButton "浏览器"\ne20  AXButton "专注模式"');
+  await openPreview(base, { pip: true, action: 'close' }, run, {
+    openPanel: async (_url, opts) => { closePayload = opts; },
+  });
+  assert.deepEqual(closePayload, { action: 'close' });
+  assert.equal(calls.length, 0);
+
+  const zh = fakeAlma('e10  AXButton "浏览器"', 'e10  AXButton "浏览器"\ne20  AXButton "专注模式"', 'false');
+  assert.equal(await openPreview(base, {}, zh.run), undefined);
+  assert.deepEqual(zh.calls[1], ['cu', 'click', 'e10', '--strategy=ax']);
+});
