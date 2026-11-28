@@ -9,7 +9,7 @@ const DARK_THEME = {
   border: "#2a2f3a",
   foreground: "#eceef2",
   muted: "#9ca3b3",
-  dim: "#6b7280",
+  dim: "#939dac",
   accent: "#5e95d7",
   blocked: "#d4b06a",
 };
@@ -23,7 +23,7 @@ const LIGHT_THEME = {
   border: "#d8dee6",
   foreground: "#171a21",
   muted: "#586070",
-  dim: "#8c95a5",
+  dim: "#626d7e",
   accent: "#2d6cdf",
   blocked: "#c08428",
 };

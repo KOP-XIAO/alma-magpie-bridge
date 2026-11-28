@@ -2,9 +2,18 @@
 // Displays live Magpie routing / quota status in Alma's Status Bar and lets
 // you jump straight into the Alma Preview / PiP panel.
 
+// Alma reloads the entry module on Refresh. Version its dependency too so an
+// in-process upgrade loads the new launcher instead of the previous PiP handler.
+import { openPreview } from "./open-preview.mjs?v=0.2.2";
+
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:3426";
 
-export async function activate(context) {
+async function pickWindow(options) {
+  const { pickMagpieView } = await import("./menu-picker.mjs?v=0.2.2");
+  return pickMagpieView(options);
+}
+
+export async function activate(context, chooseWindow = pickWindow) {
   const { ui, commands, settings, logger } = context;
 
   const statusItem = ui.createStatusBarItem({
@@ -12,13 +21,38 @@ export async function activate(context) {
     alignment: "right",
     priority: 90,
   });
-  statusItem.command = "almaMagpie.menu";
+  statusItem.command = `${context.id}.almaMagpie.menu`;
   statusItem.text = "● Magpie";
   statusItem.tooltip = "Connecting to alma-magpie-bridge…";
   statusItem.show();
 
   let disposed = false;
-  let lastNotifyTs = 0;
+  let pendingPoll;
+  const lifetime = new AbortController();
+  let sampledUrl;
+  let lastNotifyTs = -Infinity;
+  let lastNotifyKey;
+
+  const observeNotification = (data, url) => {
+    const baseline = sampledUrl !== url;
+    if (baseline) {
+      sampledUrl = url;
+      lastNotifyTs = -Infinity;
+      lastNotifyKey = undefined;
+    }
+    const n = data.lastNotify;
+    if (!n) return;
+    if (typeof n.ts !== "number" && !(typeof n.ts === "string" && n.ts.trim())) return;
+    const ts = Number(n.ts);
+    if (!Number.isFinite(ts) || ts < 0 || ts < lastNotifyTs) return;
+    const key = JSON.stringify([n.level, n.title, n.body]);
+    if (ts === lastNotifyTs && key === lastNotifyKey) return;
+    lastNotifyTs = ts;
+    lastNotifyKey = key;
+    if (baseline || !settings.get("almaMagpie.notifications", true)) return;
+    const type = n.level === "error" ? "error" : n.level === "warning" ? "warning" : "info";
+    return ui.showNotification(`${n.title || "Magpie"}: ${n.body || ""}`, { type });
+  };
 
   const getBridgeUrl = () => {
     const raw = settings.get("almaMagpie.bridgeUrl", DEFAULT_BRIDGE_URL);
@@ -28,13 +62,13 @@ export async function activate(context) {
   const renderStatus = (data) => {
     if (!data?.ok) {
       statusItem.text = "○ Magpie";
-      statusItem.tooltip = `Bridge offline (${getBridgeUrl()}) — click for options`;
+      statusItem.tooltip = `Bridge offline (${getBridgeUrl()}) — click to choose a window`;
       return;
     }
     const rs = data.shared?.["routing.status"];
     if (!rs || rs.offline) {
       statusItem.text = "○ Magpie";
-      statusItem.tooltip = "Magpie gateway offline — click to inspect";
+      statusItem.tooltip = "Magpie gateway offline — click to choose a window";
       return;
     }
     const badges = [];
@@ -47,58 +81,66 @@ export async function activate(context) {
     else statusItem.text = "● Magpie";
 
     statusItem.tooltip = badges.length
-      ? `Magpie: ${badges.join(" · ")} — click to open panel`
-      : "Magpie Routing healthy — click to open panel";
-
-    const wantNotify = settings.get("almaMagpie.notifications", true);
-    const n = data.lastNotify;
-    if (wantNotify && n && n.ts && n.ts > lastNotifyTs) {
-      lastNotifyTs = n.ts;
-      const lvl = n.level === "error" ? "error" : n.level === "warning" ? "warning" : "info";
-      ui.showNotification(`${n.title || "Magpie"}: ${n.body || ""}`, { type: lvl });
-    }
+      ? `Magpie: ${badges.join(" · ")} — click to choose a window`
+      : "Magpie Routing healthy — click to choose a window";
   };
 
-  const pollOnce = async () => {
-    if (disposed) return;
-    try {
-      const res = await fetch(`${getBridgeUrl()}/api/status`);
-      const data = await res.json();
-      renderStatus(data);
-    } catch (_) {
-      renderStatus(null);
-    }
-  };
-
-  const cmdDisp = commands.register("almaMagpie.menu", async () => {
+  const pollOnce = () => {
+    if (disposed || pendingPoll) return pendingPoll;
     const url = getBridgeUrl();
-    const picked = await ui.showQuickPick(
-      [
-        { label: "Open in Alma Preview", description: url, value: "preview" },
-        { label: "Open Floating PiP Panel", description: "alma iab pip show", value: "pip" },
-        { label: "Open Demo Preview", description: `${url}/?demo=1`, value: "demo" },
-        { label: "Refresh Bridge Status", description: "Re-query /api/status", value: "refresh" },
-      ],
-      { title: "Magpie Routing", placeholder: "Choose an action…" }
-    );
-    if (!picked) return;
-    if (picked.value === "refresh") {
-      await pollOnce();
-      return;
-    }
-    const targetUrl = picked.value === "demo" ? `${url}/?demo=1` : url;
-    try {
-      const { execFile } = await import("node:child_process");
-      const { promisify } = await import("node:util");
-      const execAsync = promisify(execFile);
-      await execAsync("alma", ["iab", "goto", targetUrl]);
-      if (picked.value === "pip") {
-        await execAsync("alma", ["iab", "pip", "show"]);
+    pendingPoll = (async () => {
+      let data;
+      try {
+        const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(10000)]);
+        const response = await fetch(`${url}/api/status`, { signal });
+        if (response.ok) data = await response.json();
+      } catch { /* A failed poll leaves the notification cursor intact. */ }
+      if (disposed || url !== getBridgeUrl()) return;
+      renderStatus(data);
+      if (data?.ok) {
+        try { await observeNotification(data, url); }
+        catch (err) { logger.warn(`Failed to show Magpie notification: ${err.message}`); }
       }
+    })().finally(() => { pendingPoll = undefined; });
+    return pendingPoll;
+  };
+
+  const open = async (options = {}) => {
+    try {
+      const hint = await openPreview(getBridgeUrl(), options);
+      if (hint && !disposed) ui.showNotification(hint, { type: "info" });
     } catch (err) {
-      logger.warn?.(`Failed to open Alma Preview: ${err?.message || err}`);
-      ui.showWarning(`Open Alma Preview panel first, then navigate to ${targetUrl}`);
+      if (disposed) return;
+      logger.warn(`Failed to open Alma Preview: ${err.message}`);
+      ui.showWarning(`Could not open Magpie in Alma: ${err.message}`);
     }
+  };
+
+  const openDisp = commands.register("almaMagpie.open", {
+    title: "Magpie Routing: Open Sidebar", handler: () => open(),
+  });
+  const pipDisp = commands.register("almaMagpie.pip", {
+    title: "Magpie Routing: Open Floating Window", handler: () => open({ pip: true }),
+  });
+  let choosingWindow = false;
+  const showActions = async () => {
+    if (disposed || choosingWindow) return;
+    choosingWindow = true;
+    try {
+      const picked = await chooseWindow({ signal: lifetime.signal });
+      if (disposed) return;
+      if (picked === "sidebar") await commands.execute("almaMagpie.open");
+      if (picked === "floating") await commands.execute("almaMagpie.pip");
+    } catch (err) {
+      if (disposed) return;
+      logger.warn(`Magpie window menu failed: ${err.message}`);
+      ui.showWarning(`Could not use the Magpie menu. Use “Magpie Routing: Open Sidebar” or “Magpie Routing: Open Floating Window” from Alma’s command palette. ${err.message}`);
+    } finally {
+      choosingWindow = false;
+    }
+  };
+  const cmdDisp = commands.register("almaMagpie.menu", {
+    title: "Magpie Routing: Choose Window", handler: showActions,
   });
 
   pollOnce();
@@ -106,8 +148,12 @@ export async function activate(context) {
 
   return {
     dispose: () => {
+      if (disposed) return;
       disposed = true;
       clearInterval(timer);
+      lifetime.abort();
+      openDisp.dispose();
+      pipDisp.dispose();
       cmdDisp.dispose();
       statusItem.dispose();
     },

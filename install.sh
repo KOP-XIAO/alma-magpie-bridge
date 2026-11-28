@@ -46,7 +46,7 @@ else
   echo "Found existing herdr-magpie at: $DEFAULT_MOD_MAIN"
 fi
 
-if [ -d "$HOME/Library/Application Support/Alma" ]; then
+if [ "$(uname -s)" = "Darwin" ]; then
   "$BIN_DIR/alma-magpie" install-plugin
 fi
 
@@ -58,6 +58,6 @@ fi
 echo ""
 echo "Next steps:"
 echo "  1. Enable background LaunchAgent: alma-magpie install-service"
-echo "  2. Open Preview in Alma app, then run:"
+echo "  2. Click Magpie in Alma’s status bar and choose Sidebar or Floating Window, or run:"
 echo "       alma-magpie open   # Dock in Alma Preview panel"
-echo "       alma-magpie pip    # Float Picture-in-Picture over Alma"
+echo "       alma-magpie pip    # Open independent floating window"

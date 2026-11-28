@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { PathBuilder, View, div, h_flex, v_flex, image, paint_path, patchOne, svg } from "../src/web/gpui-kit.mjs";
+import { PathBuilder, View, div, h_flex, v_flex, image, mountView, paint_path, patchOne, svg } from "../src/web/gpui-kit.mjs";
 import { Scrollbar } from "../src/web/gpui-base.mjs";
 import * as herdrShim from "../src/web/herdr.mjs";
 import { createTestModDir } from "./fixture.mjs";
@@ -105,61 +105,61 @@ test("mods/routing/main.js executes cleanly against the GPUI shim and renders de
   }
 });
 
-test("patchOne preserves keyed DOM identity and scrollTop across updates", () => {
-  function makeMockDoc() {
-    class MockStyle {
-      constructor() { this._map = {}; }
-      setProperty(k, v) { this._map[k] = v; }
-      getPropertyValue(k) { return this._map[k] || ""; }
-      removeProperty(k) { delete this._map[k]; }
-    }
-    class MockEl {
-      constructor(tag) {
-        this.nodeType = 1;
-        this.nodeName = tag.toUpperCase();
-        this.attrs = {};
-        this.style = new MockStyle();
-        this.childNodes = [];
-        this.parentNode = null;
-        this.scrollTop = 0;
-        this.listeners = {};
-      }
-      set id(v) { this.attrs.id = v; }
-      get id() { return this.attrs.id || ""; }
-      setAttribute(k, v) { this.attrs[k] = String(v); }
-      getAttribute(k) { return this.attrs[k] ?? null; }
-      removeAttribute(k) { delete this.attrs[k]; }
-      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-      getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 600 }; }
-      insertBefore(node, ref) {
-        if (node.parentNode) {
-          const oldIdx = node.parentNode.childNodes.indexOf(node);
-          if (oldIdx >= 0) node.parentNode.childNodes.splice(oldIdx, 1);
-        }
-        node.parentNode = this;
-        if (!ref) this.childNodes.push(node);
-        else {
-          const idx = this.childNodes.indexOf(ref);
-          if (idx >= 0) this.childNodes.splice(idx, 0, node);
-          else this.childNodes.push(node);
-        }
-        return node;
-      }
-      remove() {
-        if (!this.parentNode) return;
-        const idx = this.parentNode.childNodes.indexOf(this);
-        if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
-        this.parentNode = null;
-      }
-    }
-    return {
-      createElement: (tag) => new MockEl(tag),
-      createElementNS: (_ns, tag) => new MockEl(tag),
-      createTextNode: (txt) => ({ nodeType: 3, nodeValue: txt, remove() {} }),
-      getElementById: () => null,
-    };
+function makeMockDoc() {
+  class MockStyle {
+    constructor() { this._map = {}; }
+    setProperty(k, v) { this._map[k] = v; }
+    getPropertyValue(k) { return this._map[k] || ""; }
+    removeProperty(k) { delete this._map[k]; }
   }
+  class MockEl {
+    constructor(tag) {
+      this.nodeType = 1;
+      this.nodeName = tag.toUpperCase();
+      this.attrs = {};
+      this.style = new MockStyle();
+      this.childNodes = [];
+      this.parentNode = null;
+      this.scrollTop = 0;
+      this.listeners = {};
+    }
+    set id(v) { this.attrs.id = v; }
+    get id() { return this.attrs.id || ""; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return this.attrs[k] ?? null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 600 }; }
+    insertBefore(node, ref) {
+      if (node.parentNode) {
+        const oldIdx = node.parentNode.childNodes.indexOf(node);
+        if (oldIdx >= 0) node.parentNode.childNodes.splice(oldIdx, 1);
+      }
+      node.parentNode = this;
+      if (!ref) this.childNodes.push(node);
+      else {
+        const idx = this.childNodes.indexOf(ref);
+        if (idx >= 0) this.childNodes.splice(idx, 0, node);
+        else this.childNodes.push(node);
+      }
+      return node;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+  }
+  return {
+    createElement: (tag) => new MockEl(tag),
+    createElementNS: (_ns, tag) => new MockEl(tag),
+    createTextNode: (txt) => ({ nodeType: 3, nodeValue: txt, remove() {} }),
+    getElementById: () => null,
+  };
+}
 
+test("patchOne preserves keyed DOM identity and scrollTop across updates", () => {
   const doc = makeMockDoc();
   const buildTree = (count) => v_flex().id("root")
     .child(v_flex().id("requests-list").overflow_y_scrollbar()
@@ -174,6 +174,32 @@ test("patchOne preserves keyed DOM identity and scrollTop across updates", () =>
   assert.equal(el2.childNodes[0], listEl);
   assert.equal(listEl.scrollTop, 140);
   assert.equal(listEl.childNodes.length, 4);
+});
+
+test("rerenders retain tooltip position and release a removed hover target", () => {
+  const doc = makeMockDoc();
+  const tip = doc.createElement("div");
+  const classes = new Set();
+  tip.classList = { add: c => classes.add(c), remove: c => classes.delete(c) };
+  doc.documentElement = { clientWidth: 800, clientHeight: 1200 };
+  doc.getElementById = id => id === "gpui-tooltip" ? tip : null;
+  const container = { replaceChildren: el => { container.root = el; } };
+  let label = "Remaining quota";
+  let visible = true;
+  const mounted = mountView(container, () => div().child(visible ? div().id("provider").tooltip(label) : null), {}, doc);
+  mounted.renderOnce();
+  const chip = container.root.childNodes[0];
+  Object.defineProperty(chip, "isConnected", { get: () => Boolean(chip.parentNode) });
+  chip.listeners.pointerenter[0]({ clientX: 180, clientY: 300 });
+  assert.equal(tip.style.top, "314px");
+  label = "Quota updated";
+  mounted.renderOnce();
+  assert.equal(tip.textContent, label);
+  assert.equal(tip.style.top, "314px");
+  assert.equal(tip.style.left, "190px");
+  visible = false;
+  mounted.renderOnce();
+  assert.equal(classes.has("visible"), false);
 });
 
 test("herdr.mjs exports window() without shadowing global __ALMA_MAGPIE_BOOT__", () => {

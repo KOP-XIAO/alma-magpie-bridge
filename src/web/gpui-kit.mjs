@@ -146,7 +146,7 @@ function makeBuilder(kind, opts = {}) {
     // Typography & Surface
     bg(c) { node.style.backgroundColor = String(c); return proxy; },
     text_color(c) { node.style.color = String(c); return proxy; },
-    text_size(n) { node.style.fontSize = px(n); node.style.lineHeight = "1.28"; return proxy; },
+    text_size(n) { node.style.fontSize = px(typeof n === "number" ? Math.max(n, 11) : n); node.style.lineHeight = "1.28"; return proxy; },
     font_medium() { node.style.fontWeight = "500"; return proxy; },
     font_semibold() { node.style.fontWeight = "600"; return proxy; },
     font_bold() { node.style.fontWeight = "700"; return proxy; },
@@ -399,37 +399,49 @@ function injectSvg(el, assetPath) {
   }
 }
 
-let activeTooltipEl = null;
-
 function ensureTooltipController(doc) {
   const tipEl = doc.getElementById("gpui-tooltip");
   if (!tipEl) return null;
-  const moveTip = (e) => {
-    if (!activeTooltipEl) return;
+  let activeTooltipEl = null;
+  let pointer = null;
+  const moveTip = () => {
     const pad = 12;
     const vw = doc.documentElement.clientWidth || 360;
     const vh = doc.documentElement.clientHeight || 600;
     const rect = tipEl.getBoundingClientRect();
-    let x = (e?.clientX ?? 20) + 10;
-    let y = (e?.clientY ?? 20) + 14;
+    let x = pointer.clientX + 10;
+    let y = pointer.clientY + 14;
     if (x + rect.width > vw - pad) x = Math.max(pad, vw - rect.width - pad);
-    if (y + rect.height > vh - pad) y = Math.max(pad, (e?.clientY ?? y) - rect.height - 10);
+    if (y + rect.height > vh - pad) y = Math.max(pad, pointer.clientY - rect.height - 10);
     tipEl.style.left = `${Math.round(x)}px`;
     tipEl.style.top = `${Math.round(y)}px`;
   };
   return {
     show(el, text, e) {
       activeTooltipEl = el;
-      tipEl.textContent = text;
+      pointer = e;
+      if (tipEl.textContent !== text) tipEl.textContent = text;
       tipEl.classList.add("visible");
-      moveTip(e);
+      moveTip();
     },
     move(el, e) {
-      if (activeTooltipEl === el) moveTip(e);
+      if (activeTooltipEl !== el) return;
+      pointer = e;
+      moveTip();
+    },
+    refresh() {
+      if (!activeTooltipEl) return;
+      const text = activeTooltipEl.__gpuiVNode?.tooltip;
+      if (!activeTooltipEl.isConnected || !text) this.hide(activeTooltipEl);
+      else if (tipEl.textContent !== text) {
+        tipEl.textContent = text;
+        moveTip();
+      }
     },
     hide(el) {
       if (activeTooltipEl === el) {
         activeTooltipEl = null;
+        pointer = null;
         tipEl.classList.remove("visible");
       }
     },
@@ -556,10 +568,6 @@ function bindEvents(el, vnode, cx, doc, tipCtrl) {
     });
   }
 
-  if (vnode.tooltip && el.__gpuiIsHovered && tipCtrl) {
-    tipCtrl.show(el, vnode.tooltip, null);
-  }
-
   if (vnode.events.sizeChange && !el.__gpuiResizeObserver && typeof ResizeObserver === "function") {
     const ro = new ResizeObserver((entries) => {
       const entry = entries[entries.length - 1];
@@ -570,12 +578,6 @@ function bindEvents(el, vnode, cx, doc, tipCtrl) {
     });
     ro.observe(el);
     el.__gpuiResizeObserver = ro;
-    // Also dispatch immediate measured box when mounted in layout
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0 && el.__gpuiLastObservedW === undefined) {
-      el.__gpuiLastObservedW = rect.width;
-      vnode.events.sizeChange({ width: rect.width, height: rect.height }, cx);
-    }
   }
 }
 
@@ -746,6 +748,7 @@ export function mountView(container, renderFn, cx, doc = document) {
       container.replaceChildren(next);
       rootNode = next;
     }
+    tipCtrl?.refresh();
   };
   return {
     renderOnce,

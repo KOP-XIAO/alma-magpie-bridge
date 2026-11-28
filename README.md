@@ -1,6 +1,6 @@
 # alma-magpie-bridge
 
-Zero-dependency local **GPUI-to-DOM shim & loopback bridge** that renders unmodified [`herdr-magpie`](https://github.com/dorokuma/herdr-magpie) (`mods/routing/main.js`) directly inside macOS **Alma** (Preview side panel / Picture-in-Picture float + optional StatusBar plugin).
+Local **GPUI-to-DOM shim & loopback bridge** that renders unmodified [`herdr-magpie`](https://github.com/dorokuma/herdr-magpie) (`mods/routing/main.js`) in the **Alma** workspace Browser or in an independent floating macOS window. See [the maintainer handoff](HANDOFF.md) for local installation and verification across Macs.
 
 > Because the bridge loads `mods/routing/main.js` directly at runtime with only a 3-line import rewrite, updates to `herdr-magpie` apply immediately via hot-reload without maintaining a second UI codebase.
 
@@ -26,8 +26,8 @@ Zero-dependency local **GPUI-to-DOM shim & loopback bridge** that renders unmodi
                           │
         ┌─────────────────┴─────────────────┐
         ▼                                   ▼
- Alma Preview / PiP Panel       alma-plugin/ (StatusBar badge)
- (`alma iab goto` / `pip show`) (`~/Library/Application Support/Alma/plugins/`)
+ Alma Browser or Magpie.app     alma-plugin/ (Magpie menu)
+ (WKWebView in an NSPanel)      (`~/.config/alma/plugins/` by default)
 ```
 
 ---
@@ -35,6 +35,8 @@ Zero-dependency local **GPUI-to-DOM shim & loopback bridge** that renders unmodi
 ## Installation (macOS)
 
 Requires **Node.js >= 20**, **git**, **curl**, and **Alma** (plus **Magpie** gateway running locally or configured in `mods/routing/config.json`).
+
+The compact status menu and independent floating window need Apple Command Line Tools (`xcrun --find swiftc`). The plugin installer prebuilds the menu helper. If compilation is unavailable then, opening the menu retries. The floating window helper builds on first use.
 
 ### One-line Install
 
@@ -73,11 +75,14 @@ alma-magpie install-service
    # or run in foreground:
    alma-magpie start
    ```
-2. Open the **Preview** panel in macOS Alma, then attach Magpie:
+2. In Alma chat, click **Magpie** to open a compact icon menu at the pointer, then choose **Sidebar** for the docked Browser or **Floating Window** for the always-on-top window. The same commands are available in a terminal:
    ```bash
-   alma-magpie open   # open inside Alma Preview panel
-   alma-magpie pip    # float Picture-in-Picture over Alma (e.g. alongside Herdr view)
+   alma-magpie open
+   alma-magpie pip
    ```
+   **Keep open in this chat** pins the dock for that conversation. Docking uses the Alma Accessibility helper; if it cannot identify the Browser control, open the Browser tab manually. The floating window has no top title bar. Drag the bottom grip to move the window. Use the red close button in the bottom right. The window stays visible while typing in the embedded Herdr tab and can be resized or closed independently. The initial width follows the Alma sidebar, the last measured width, or a 420-point fallback. The initial height extends from below the menu bar to just above the macOS Dock. An already open window keeps its manual size. The Browser toolbar's built-in PiP button continues to use Alma's own mirror.
+
+   For a native routing pane in the standalone Herdr app, select **Settings → Look → Layout → Magpie**, then **Routing**.
 3. To update `herdr-magpie` on a Mac without `herdr-app`:
    ```bash
    alma-magpie sync-mod

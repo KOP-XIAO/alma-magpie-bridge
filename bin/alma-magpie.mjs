@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { resolveModLocation } from "../src/host-guard.mjs";
 import { createBridgeServer } from "../src/server.mjs";
 
+import { openPreview } from "../alma-plugin/open-preview.mjs";
+
 const SELF_BIN = fs.realpathSync(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.dirname(path.dirname(SELF_BIN));
 const LAUNCH_LABEL = "com.alma-magpie.bridge";
@@ -38,22 +40,6 @@ function parseFlags(argv) {
   return { cmd: positional[0] || "start", flags };
 }
 
-function resolveAlmaBin() {
-  const candidates = [
-    process.env.ALMA_BIN,
-    path.join(os.homedir(), ".local", "bin", "alma"),
-    "/opt/homebrew/bin/alma",
-    "/usr/local/bin/alma",
-  ].filter(Boolean);
-  for (const bin of candidates) {
-    try {
-      fs.accessSync(bin, fs.constants.X_OK);
-      return bin;
-    } catch (_) { /* continue */ }
-  }
-  return "alma";
-}
-
 function printHelp() {
   console.log(`alma-magpie — Render unmodified herdr-magpie inside macOS Alma
 
@@ -67,14 +53,6 @@ Usage:
   alma-magpie uninstall-service
   alma-magpie install-plugin
 `);
-}
-
-function runAlma(args) {
-  const alma = resolveAlmaBin();
-  const r = spawnSync(alma, args, { encoding: "utf8" });
-  if (r.stdout) process.stdout.write(r.stdout);
-  if (r.stderr) process.stderr.write(r.stderr);
-  return r.status ?? 1;
 }
 
 function xmlEscape(s) {
@@ -118,8 +96,8 @@ async function cmdStart(flags) {
   const url = `http://${addr.host}:${addr.port}${flags.demo ? "/?demo=1" : ""}`;
   console.log(`alma-magpie-bridge listening at ${url}`);
   console.log(`Watching mod: ${bridge.modDir}`);
-  console.log(`Open in Alma Preview: alma iab goto "${url}"`);
-  console.log(`Open as PiP float:    alma iab goto "${url}" && alma iab pip show`);
+  console.log(`Open in Alma Preview: alma-magpie open --port ${addr.port}${flags.demo ? " --demo" : ""}`);
+  console.log(`Open as PiP float:    alma-magpie pip --port ${addr.port}${flags.demo ? " --demo" : ""}`);
 
   const shutdown = async () => {
     await bridge.close();
@@ -129,16 +107,13 @@ async function cmdStart(flags) {
   process.on("SIGTERM", shutdown);
 }
 
-function cmdOpen(flags, pip = false) {
-  const url = `http://${flags.host}:${flags.port}${flags.demo ? "/?demo=1" : ""}`;
-  const rc = runAlma(["iab", "goto", url]);
-  if (rc !== 0) {
-    console.error("\nHint: Open Alma's Preview panel first (or click Preview in any workspace), then re-run.");
-    process.exit(rc);
-  }
-  if (pip) {
-    const pipRc = runAlma(["iab", "pip", "show"]);
-    if (pipRc !== 0) process.exit(pipRc);
+async function cmdOpen(flags, pip) {
+  try {
+    const hint = await openPreview(`http://${flags.host}:${flags.port}`, { pip, demo: flags.demo });
+    if (hint) console.warn(hint);
+  } catch (err) {
+    console.error(`Could not open Magpie in Alma: ${err.message}`);
+    process.exitCode = 1;
   }
 }
 
@@ -296,20 +271,28 @@ function cmdUninstallService() {
   console.log(`Removed LaunchAgent: ${plistPath}`);
 }
 
-function cmdInstallPlugin() {
+async function cmdInstallPlugin() {
   const srcDir = path.join(ROOT_DIR, "alma-plugin");
-  const pluginsRoot = path.join(os.homedir(), "Library", "Application Support", "Alma", "plugins");
+  const pluginsRoot = process.env.ALMA_PLUGINS_DIR || path.join(os.homedir(), ".config", "alma", "plugins");
   const destDir = path.join(pluginsRoot, "alma-magpie-status");
   fs.mkdirSync(destDir, { recursive: true });
-  for (const name of ["manifest.json", "main.js"]) {
-    const src = path.join(srcDir, name);
+  for (const name of ["FloatingPanel.swift", "MenuPicker.swift", "floating-panel.mjs", "menu-picker.mjs", "open-preview.mjs", "main.js", "manifest.json"]) {
+    const src = name.endsWith(".swift") ? path.join(ROOT_DIR, "native", name) : path.join(srcDir, name);
     const dst = path.join(destDir, name);
     const tmp = path.join(destDir, `.${name}.tmp`);
     fs.copyFileSync(src, tmp);
     fs.renameSync(tmp, dst);
   }
+  if (process.platform === "darwin") {
+    try {
+      const { buildMenuPicker } = await import("../alma-plugin/menu-picker.mjs");
+      await buildMenuPicker();
+    } catch (error) {
+      console.warn(`Menu prebuild skipped; opening the menu will retry. ${error.message}`);
+    }
+  }
   console.log(`Installed Alma StatusBar plugin to: ${destDir}`);
-  console.log("Restart Alma or click Refresh in Alma Settings > Plugins.");
+  console.log("Refresh in Alma Settings > Plugins, or restart Alma to load the updated entry.");
 }
 
 const { cmd, flags } = parseFlags(process.argv.slice(2));
@@ -319,13 +302,13 @@ if (flags.help || cmd === "help") {
 }
 
 if (cmd === "start") await cmdStart(flags);
-else if (cmd === "open") cmdOpen(flags, false);
-else if (cmd === "pip") cmdOpen(flags, true);
+else if (cmd === "open") await cmdOpen(flags, false);
+else if (cmd === "pip") await cmdOpen(flags, true);
 else if (cmd === "status") await cmdStatus(flags);
 else if (cmd === "sync-mod") await cmdSyncMod(flags);
 else if (cmd === "install-service") cmdInstallService(flags);
 else if (cmd === "uninstall-service") cmdUninstallService();
-else if (cmd === "install-plugin") cmdInstallPlugin();
+else if (cmd === "install-plugin") await cmdInstallPlugin();
 else {
   console.error(`Unknown subcommand: ${cmd}`);
   printHelp();
