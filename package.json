@@ -1,0 +1,31 @@
+{
+  "name": "alma-magpie-bridge",
+  "version": "0.1.0",
+  "description": "Local GPUI-to-DOM shim & loopback bridge rendering unmodified herdr-magpie inside macOS Alma",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "alma-magpie": "./bin/alma-magpie.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/alma-magpie.mjs start",
+    "demo": "node ./bin/alma-magpie.mjs start --demo",
+    "open-alma": "node ./bin/alma-magpie.mjs open",
+    "open-pip": "node ./bin/alma-magpie.mjs pip",
+    "sync-mod": "node ./bin/alma-magpie.mjs sync-mod",
+    "install-plugin": "node ./bin/alma-magpie.mjs install-plugin",
+    "install-service": "node ./bin/alma-magpie.mjs install-service",
+    "uninstall-service": "node ./bin/alma-magpie.mjs uninstall-service",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "alma",
+    "herdr",
+    "herdr-magpie",
+    "magpie",
+    "gpui"
+  ],
+  "license": "MIT"
+}

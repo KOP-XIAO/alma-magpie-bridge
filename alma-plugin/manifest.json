@@ -1,0 +1,44 @@
+{
+  "id": "alma-magpie-status",
+  "name": "Magpie Routing Status",
+  "version": "0.1.0",
+  "description": "Status bar indicator and quick switcher linking macOS Alma with the alma-magpie-bridge Magpie Routing panel.",
+  "author": {
+    "name": "kopshawn"
+  },
+  "main": "main.js",
+  "engines": {
+    "alma": "^0.1.0"
+  },
+  "type": "ui",
+  "permissions": [
+    "network:fetch",
+    "shell:execute",
+    "notifications"
+  ],
+  "activationEvents": [
+    "onStartup"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "almaMagpie.menu",
+        "title": "Magpie Routing: Quick Actions"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "almaMagpie.bridgeUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:3426",
+          "description": "Local URL of alma-magpie-bridge"
+        },
+        "almaMagpie.notifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mirror proactive Magpie quota/error alerts into Alma notifications"
+        }
+      }
+    }
+  }
+}
