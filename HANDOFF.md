@@ -2,20 +2,20 @@
 
 ## 接手时先确认版本
 
-本文对应本地 0.4.0。根目录现直接包含 `manifest.json`（`id: "alma-magpie-bridge"`、`name: "Alma Magpie Bridge"`、`main: "alma-plugin/main.js"`），整仓即为自包含 Alma 插件；完整源码应包括 `manifest.json`、`native/FloatingPanel.swift`、`native/MenuPicker.swift`、`src/service-manager.mjs`、`src/mod-sync.mjs`、`alma-plugin/floating-panel.mjs`、`tests/plugin.test.mjs`、`scripts/ci-check.mjs` 和本文。跨设备只携带源码或在 Alma 中通过 GitHub URL 安装，另一台 Mac 使用自己的网关配置、Alma 登录和本地构建缓存。
+本文对应本地 0.5.0。根目录现直接包含 `manifest.json`（`id: "alma-magpie-bridge"`、`name: "Alma Magpie Bridge"`、`main: "alma-plugin/main.js"`），整仓即为自包含 Alma 插件；完整源码应包括 `manifest.json`、`native/FloatingPanel.swift`、`src/service-manager.mjs`、`src/mod-sync.mjs`、`alma-plugin/floating-panel.mjs`、`tests/plugin.test.mjs`、`scripts/ci-check.mjs` 和本文。跨设备只携带源码或在 Alma 中通过 GitHub URL 安装，另一台 Mac 使用自己的网关配置、Alma 登录和本地构建缓存。
 
 ## 在另一台 Mac 安装与双模式运行
 
 ### 方式一（推荐）：在 Alma 插件面板直接安装与更新
 
-1. 打开 **Alma → Settings → Plugins**，粘贴 `https://github.com/KOP-XIAO/alma-magpie-bridge` 安装。Alma 会将整个仓库安装到 `~/.config/alma/plugins/alma-magpie-bridge/` 并显示 **Alma Magpie Bridge 0.4.0**。
+1. 打开 **Alma → Settings → Plugins**，粘贴 `https://github.com/KOP-XIAO/alma-magpie-bridge` 安装。Alma 会将整个仓库安装到 `~/.config/alma/plugins/alma-magpie-bridge/` 并显示 **Alma Magpie Bridge 0.5.0**。
 2. 首次启动默认采用 **内置 Bridge 模式**（随插件激活自动监听 `127.0.0.1:3426`，退出/刷新自动释放端口），若无 routing mod 可直接在 Magpie 菜单点击 **Sync herdr-magpie Mod**。
-3. 如需在**关闭 Alma 时也保持 `127.0.0.1:3426` 与 `alma-magpie pip` 可访问**，可在 Magpie 原生菜单勾选 **Keep Running Without Alma**（或开启设置项 `almaMagpie.keepBridgeRunning`）。插件会使用系统 Node（避开 `Alma.app` 内私有 runtime）把后台 LaunchAgent 指向插件目录自身的 `bin/alma-magpie.mjs`，并在后续通过 Alma 插件面板升级后自动平滑重启后台服务。
-4. 点击 Magpie 菜单中的 **Check for Updates** 或 **Alma → Settings → Plugins → Update** 即可完成面板、Bridge 服务端与原生 Swift 助手的联动更新。
+3. 如需在**关闭 Alma 时也保持 `127.0.0.1:3426` 与 `alma-magpie pip` 可访问**，可在 Magpie 菜单选中 **Keep Running Without Alma**（或开启设置项 `almaMagpie.keepBridgeRunning`）。插件会使用系统 Node（避开 `Alma.app` 内私有 runtime）把后台 LaunchAgent 指向插件目录自身的 `bin/alma-magpie.mjs`，并在后续通过 Alma 插件面板升级后自动平滑重启后台服务。
+4. 点击 Magpie 菜单中的 **Check for Updates** 或 **Alma → Settings → Plugins → Update** 即可完成面板、Bridge 服务端与原生浮窗的联动更新。
 
 ### 方式二：从本地开发目录手工安装
 
-需要 macOS、Node.js 20 或更高版本、Alma 和已安装的 Herdr routing mod。贴近指针的图标菜单与独立浮窗使用 Apple Command Line Tools；用 `xcrun --find swiftc` 检查。
+需要 macOS、Node.js 20 或更高版本、Alma 和已安装的 Herdr routing mod。状态栏菜单直接使用 Alma 原生 `ui.showQuickPick`（无需编译，字体与主题 100% 与宿主一致）；独立浮窗使用 Apple Command Line Tools，用 `xcrun --find swiftc` 检查。
 
 ```sh
 node --version
@@ -28,7 +28,7 @@ node bin/alma-magpie.mjs install-service
 node bin/alma-magpie.mjs doctor
 ```
 
-执行 `install-plugin` 会将整套插件安装至 `${ALMA_PLUGINS_DIR:-$HOME/.config/alma/plugins}/alma-magpie-bridge` 并自动移除旧目录 `alma-magpie-status`。在 Alma 的 **Settings → Plugins → Refresh** 刷新后，面板显示 **Alma Magpie Bridge 0.4.0**。
+执行 `install-plugin` 会将整套插件安装至 `${ALMA_PLUGINS_DIR:-$HOME/.config/alma/plugins}/alma-magpie-bridge` 并自动移除旧目录 `alma-magpie-status`。在 Alma 的 **Settings → Plugins → Refresh** 刷新后，面板显示 **Alma Magpie Bridge 0.5.0**。
 
 ## 界面及责任边界
 
@@ -44,9 +44,9 @@ node bin/alma-magpie.mjs doctor
 
 独立浮窗的宽度跟随可见 Browser 或本机上次测得的宽度，回退为 420 点；一旦用户手动拖动或缩放窗口，`UserDefaults` 会持久化窗口位置与尺寸并在多显示器变化时自动裁剪进可见区。无记录时的初始高度按鼠标所在显示器的 `visibleFrame` 计算，顶部留 12 点，底部在 macOS Dock 上方留 6 点，适用于 Dock 位于其他边缘或自动隐藏的情况。底边高 24 点，顶部带 0.5pt 细分隔线，左侧为圆形置顶图钉开关（默认置顶），中央可拖动、双击可重置默认位置尺寸，右侧为低饱和单色圆形关闭按钮（悬停时高亮为 macOS 珊瑚红）；窗口也支持 `Esc` / `⌘W` 关闭和 `⌘R` 刷新，主题与网页 `#alma-theme-pill` 自动联动。外部链接通过系统默认浏览器打开。只读的 AX 测量在 `pip` 路径使用 1.2s 短超时，失败时迅速回退缓存打开浮窗。`pip` 直接渲染独立浮窗，不会主动切换当前 Alma 标签。
 
-## 插件热升级与实时通知（0.4.0）
+## 插件热升级与实时通知（0.5.0）
 
-Alma 的 Refresh 会重新导入插件入口，但 Node 可能继续复用相同 URL 的依赖模块。0.3.0+ 在 [alma-plugin/main.js](alma-plugin/main.js) 与 [alma-plugin/open-preview.mjs](alma-plugin/open-preview.mjs) 中动态拼接根目录 `manifest.json` 版本号与模块 `mtimeMs`；同时插件优先订阅 `/api/events` SSE（按单调 `seq` 去重以防突发告警丢失），断线期间由 3 秒 `/api/status` 轮询无缝兜底。bridge 服务重启时，前端通过 `bootId` 变化与 `403` 自动重连新 `sessionToken`，升级新构建的 `Magpie.app` 前也会优雅停止旧 hash 的浮窗进程。升级验收应保留原 Alma 进程：先用 CLI 打开演示浮窗，再实际选择 **Magpie → Floating Window**，确认同一独立窗口切回本机实时路由；若刚升级完浮窗代码，确认新浮窗正常启动并显示最新底边圆形关闭按钮与图钉联动。`install-plugin` 已同时预编译 `MenuPicker` 与 `FloatingPanel`，并在编译新版本后清理同级过期 hash 缓存。
+Alma 的 Refresh 会重新导入插件入口，但 Node 可能继续复用相同 URL 的依赖模块。0.3.0+ 在 [alma-plugin/main.js](alma-plugin/main.js) 与 [alma-plugin/open-preview.mjs](alma-plugin/open-preview.mjs) 中动态拼接根目录 `manifest.json` 版本号与模块 `mtimeMs`；同时插件优先订阅 `/api/events` SSE（按单调 `seq` 去重以防突发告警丢失），断线期间由 3 秒 `/api/status` 轮询无缝兜底。bridge 服务重启时，前端通过 `bootId` 变化与 `403` 自动重连新 `sessionToken`，升级新构建的 `Magpie.app` 前也会优雅停止旧 hash 的浮窗进程。升级验收应保留原 Alma 进程：先用 CLI 打开演示浮窗，再实际通过 QuickPick 选择 **Open Floating Window** / **Focus Floating Window**，确认同一独立窗口切回本机实时路由；若刚升级完浮窗代码，确认新浮窗正常启动并显示最新底边圆形关闭按钮与图钉联动。`install-plugin` 会预编译 `FloatingPanel`，并在编译新版本后清理同级过期 hash 缓存。
 
 ## 文件落点
 

@@ -65,9 +65,82 @@ function parseLocalBridgeTarget(rawUrl) {
   }
 }
 
-async function pickWindow(options) {
-  const { pickMagpieView } = await import(versionedUrl("./menu-picker.mjs"));
-  return pickMagpieView(options);
+async function pickActionWithQuickPick(ui, { signal, floatingOpen = false, bridgeOffline = false, serviceEnabled = false } = {}) {
+  if (signal?.aborted) return null;
+  if (typeof ui?.showQuickPick !== "function") {
+    throw new Error("Alma QuickPick API is unavailable.");
+  }
+  const items = [
+    {
+      label: "Open Sidebar",
+      description: "Docked in Alma Browser",
+      detail: "Open or focus Magpie routing dashboard inside the workspace Browser panel",
+      value: "sidebar",
+    },
+    {
+      label: floatingOpen ? "Focus Floating Window" : "Open Floating Window",
+      description: floatingOpen ? "Active · Always-on-top panel" : "Always-on-top panel",
+      detail: "Open the independent non-activating macOS window above Alma",
+      value: "floating",
+    },
+  ];
+  if (floatingOpen) {
+    items.push({
+      label: "Close Floating Window",
+      description: "Dismiss active Magpie panel",
+      detail: "Close the running independent floating window",
+      value: "close-floating",
+    });
+  }
+  items.push({
+    label: "Open Demo Window",
+    description: "Offline sample data",
+    detail: "Preview the routing dashboard with demo fixtures",
+    value: "demo-floating",
+  });
+  if (process.platform === "darwin") {
+    items.push({
+      label: "Keep Running Without Alma",
+      description: serviceEnabled ? "Enabled · Background LaunchAgent" : "Off · Embedded in Alma",
+      detail: "Run a standalone LaunchAgent on system Node so 127.0.0.1:3426 stays live when Alma is closed",
+      value: "toggle-service",
+    });
+  }
+  if (bridgeOffline) {
+    items.push({
+      label: "Start Bridge Service",
+      description: "Bridge currently offline",
+      detail: "Start or restart the local bridge service on 127.0.0.1",
+      value: "start-bridge",
+    });
+  }
+  items.push(
+    {
+      label: "Check for Updates",
+      description: `Current v${readPluginVersion()}`,
+      detail: "Check Alma’s plugin registry for newer Alma Magpie Bridge versions",
+      value: "check-updates",
+    },
+    {
+      label: "Sync herdr-magpie Mod",
+      description: "dorokuma/herdr-magpie",
+      detail: "Download or update upstream mods/routing from GitHub (preserves config.json)",
+      value: "sync-mod",
+    },
+    {
+      label: "View Bridge Logs",
+      description: "~/Library/Logs/alma-magpie-bridge.log",
+      detail: "Open the standalone LaunchAgent log file",
+      value: "open-logs",
+    }
+  );
+
+  const picked = await ui.showQuickPick(items, {
+    title: "Alma Magpie Bridge",
+    placeholder: "Choose a Magpie view, background service mode, or maintenance action",
+  });
+  if (signal?.aborted || picked == null) return null;
+  return typeof picked === "string" ? picked : (picked.value ?? null);
 }
 
 async function defaultOpenPreview(url, options) {
@@ -80,8 +153,9 @@ async function defaultFloatingRunning() {
   return isFloatingPanelRunning();
 }
 
-export async function activate(context, chooseWindow = pickWindow, services = {}) {
+export async function activate(context, chooseWindow, services = {}) {
   const { ui, commands, settings, logger } = context;
+  const pickAction = chooseWindow ?? ((opts) => pickActionWithQuickPick(ui, opts));
   const { pluginRoot } = resolveManifestLocation();
   const openImpl = services.openPreview ?? defaultOpenPreview;
   const checkFloatingRunning = services.isFloatingPanelRunning ?? defaultFloatingRunning;
@@ -695,7 +769,7 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
       if (process.platform === "darwin" && services.manageBridge !== false) {
         try { serviceEnabled = (await loadServiceManager()).getLaunchAgentInfo().installed; } catch { /* fallback */ }
       }
-      const picked = await chooseWindow({ signal: lifetime.signal, floatingOpen, bridgeOffline, serviceEnabled });
+      const picked = await pickAction({ signal: lifetime.signal, floatingOpen, bridgeOffline, serviceEnabled });
       if (disposed || !picked) return;
       if (picked === "sidebar") await open();
       else if (picked === "floating") await open({ pip: true });

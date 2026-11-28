@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -217,12 +216,6 @@ async function cmdInstallPlugin() {
 
   if (process.platform === "darwin") {
     try {
-      const { buildMenuPicker } = await import("../alma-plugin/menu-picker.mjs");
-      await buildMenuPicker();
-    } catch (error) {
-      console.warn(`Menu prebuild skipped; opening the menu will retry. ${error.message}`);
-    }
-    try {
       const { buildFloatingPanel } = await import("../alma-plugin/floating-panel.mjs");
       await buildFloatingPanel();
     } catch (error) {
@@ -243,17 +236,6 @@ function findAlmaBinary() {
   }
   const which = spawnSync("which", ["alma"], { encoding: "utf8" });
   return which.status === 0 ? which.stdout.trim() : "";
-}
-
-function expectedMenuPickerBuilt() {
-  try {
-    const src = fs.readFileSync(path.join(ROOT_DIR, "native", "MenuPicker.swift"));
-    const digest = crypto.createHash("sha256").update(src).update(process.arch).digest("hex").slice(0, 16);
-    const bin = path.join(os.homedir(), "Library", "Caches", "org.alma-magpie.MenuPicker", digest, "MagpieMenu");
-    return { exists: fs.existsSync(bin), bin };
-  } catch {
-    return { exists: false, bin: "" };
-  }
 }
 
 function latestFloatingAppBuilt() {
@@ -347,10 +329,8 @@ async function cmdDoctor(flags) {
     "package.json",
     "alma-plugin/main.js",
     "alma-plugin/open-preview.mjs",
-    "alma-plugin/menu-picker.mjs",
     "alma-plugin/floating-panel.mjs",
     "native/FloatingPanel.swift",
-    "native/MenuPicker.swift",
     "src/server.mjs",
   ];
   const missingFiles = required.filter((f) => !fs.existsSync(path.join(pluginDir, f)));
@@ -374,9 +354,7 @@ async function cmdDoctor(flags) {
   );
 
   if (process.platform === "darwin") {
-    const menuCache = expectedMenuPickerBuilt();
     const panelCache = latestFloatingAppBuilt();
-    push("MenuPicker cache", menuCache.exists ? "ok" : "warn", menuCache.exists ? menuCache.bin : "not prebuilt (compiles on first click)");
     push("FloatingPanel cache", panelCache.exists ? "ok" : "warn", panelCache.exists ? `${panelCache.bin} (${panelCache.count} build)` : "not prebuilt (compiles on first click)");
   }
 

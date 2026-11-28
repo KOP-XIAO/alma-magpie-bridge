@@ -279,6 +279,65 @@ test('embedded bridge starts automatically when no external server exists and fr
   await assert.rejects(() => fetch(`http://127.0.0.1:${port}/api/status`));
 });
 
+test('default menu uses Alma native ui.showQuickPick with unified branding and full actions', async t => {
+  const quickPickCalls = [];
+  const openPreview = t.mock.fn(async () => undefined);
+  let floatingOpen = false;
+  let nextPick;
+  const commands = new Map();
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async () => sample(null));
+  const context = {
+    id: 'alma-magpie-bridge',
+    settings: { get: (_k, f) => f },
+    logger: { info() {}, warn() {} },
+    commands: {
+      register(id, cmd) {
+        const key = `${context.id}.${id}`;
+        commands.set(key, cmd.handler);
+        return { dispose: () => commands.delete(key) };
+      },
+    },
+    ui: {
+      createStatusBarItem: (opts) => ({ ...opts, show() {}, dispose() {} }),
+      showNotification() {},
+      showWarning() {},
+      showQuickPick: async (items, opts) => {
+        quickPickCalls.push({ items, opts });
+        return nextPick;
+      },
+    },
+  };
+  const plugin = await activate(context, undefined, {
+    manageBridge: false,
+    openPreview,
+    isFloatingPanelRunning: async () => floatingOpen,
+  });
+  t.after(() => plugin.dispose());
+  await settle();
+
+  const menu = commands.get('alma-magpie-bridge.almaMagpie.menu');
+  nextPick = { value: 'floating' };
+  await menu();
+  assert.equal(quickPickCalls[0].opts.title, 'Alma Magpie Bridge');
+  assert.deepEqual(
+    quickPickCalls[0].items.map(i => i.value),
+    ['sidebar', 'floating', 'demo-floating', ...(process.platform === 'darwin' ? ['toggle-service'] : []), 'check-updates', 'sync-mod', 'open-logs']
+  );
+  assert.deepEqual(openPreview.mock.calls[0].arguments[1], { pip: true });
+
+  floatingOpen = true;
+  nextPick = 'sidebar';
+  await menu();
+  assert.equal(quickPickCalls[1].items[1].label, 'Focus Floating Window');
+  assert.ok(quickPickCalls[1].items.some(i => i.value === 'close-floating'));
+  assert.deepEqual(openPreview.mock.calls[1].arguments[1], {});
+
+  nextPick = undefined;
+  await menu();
+  assert.equal(openPreview.mock.callCount(), 2);
+});
+
 test('package.json matches root manifest.json identity, version and plugin import hygiene', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
