@@ -47,11 +47,46 @@ private final class FloatingPanel: NSPanel {
     }
 }
 
+private final class EdgeIconButton: NSButton {
+    var onStateChanged: (() -> Void)?
+    private(set) var isHovered = false
+    private(set) var isPressed = false
+    private var hoverArea: NSTrackingArea?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area = hoverArea { removeTrackingArea(area) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        onStateChanged?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        onStateChanged?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        onStateChanged?()
+        super.mouseDown(with: event)
+        isPressed = false
+        onStateChanged?()
+    }
+}
+
 // A dedicated bottom edge keeps window gestures outside the bridge's hit targets.
 private final class PanelEdge: NSView {
-    static let height: CGFloat = 22
-    private let pinButton = NSButton()
-    private let closeButton = NSButton()
+    static let height: CGFloat = 24
+    private let pinButton = EdgeIconButton()
+    private let closeButton = EdgeIconButton()
     private var hovering = false
     private var hoverArea: NSTrackingArea?
 
@@ -77,13 +112,14 @@ private final class PanelEdge: NSView {
         pinButton.target = self
         pinButton.action = #selector(togglePin)
         pinButton.wantsLayer = true
-        pinButton.layer?.cornerRadius = 5
+        pinButton.layer?.cornerRadius = 9
         pinButton.translatesAutoresizingMaskIntoConstraints = false
+        pinButton.onStateChanged = { [weak self] in self?.styleButtons() }
         addSubview(pinButton)
 
         closeButton.isBordered = false
         closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Magpie")
-        closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .bold)
         closeButton.imagePosition = .imageOnly
         closeButton.setAccessibilityLabel("Close Magpie")
         closeButton.toolTip = "Close Magpie (⌘W / Esc)"
@@ -92,20 +128,21 @@ private final class PanelEdge: NSView {
         closeButton.target = self
         closeButton.action = #selector(closeWindow)
         closeButton.wantsLayer = true
-        closeButton.layer?.cornerRadius = 5
+        closeButton.layer?.cornerRadius = 9
         closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.onStateChanged = { [weak self] in self?.styleButtons() }
         addSubview(closeButton)
 
         NSLayoutConstraint.activate([
-            pinButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            pinButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             pinButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            pinButton.widthAnchor.constraint(equalToConstant: 24),
-            pinButton.heightAnchor.constraint(equalToConstant: 17),
+            pinButton.widthAnchor.constraint(equalToConstant: 18),
+            pinButton.heightAnchor.constraint(equalToConstant: 18),
 
-            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 24),
-            closeButton.heightAnchor.constraint(equalToConstant: 17),
+            closeButton.widthAnchor.constraint(equalToConstant: 18),
+            closeButton.heightAnchor.constraint(equalToConstant: 18),
         ])
         styleButtons()
     }
@@ -141,18 +178,30 @@ private final class PanelEdge: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let symbol = isPinned ? "pin.fill" : "pin"
             pinButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Always on Top")
-            pinButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            pinButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
             pinButton.toolTip = isPinned ? "Always on Top (click to unpin)" : "Floating Unpinned (click to pin on top)"
             if isPinned {
-                pinButton.contentTintColor = NSColor.controlAccentColor.withAlphaComponent(hovering ? 1.0 : 0.88)
-                pinButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(hovering ? 0.22 : 0.11).cgColor
+                let tintAlpha: CGFloat = pinButton.isHovered ? 1.0 : 0.82
+                let bgAlpha: CGFloat = pinButton.isPressed ? 0.28 : (pinButton.isHovered ? 0.22 : (hovering ? 0.14 : 0.10))
+                pinButton.contentTintColor = NSColor.controlAccentColor.withAlphaComponent(tintAlpha)
+                pinButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(bgAlpha).cgColor
             } else {
-                pinButton.contentTintColor = NSColor.secondaryLabelColor.withAlphaComponent(hovering ? 0.95 : 0.72)
-                pinButton.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(hovering ? 0.16 : 0.06).cgColor
+                let tintAlpha: CGFloat = pinButton.isHovered ? 0.90 : (hovering ? 0.72 : 0.48)
+                let bgAlpha: CGFloat = pinButton.isPressed ? 0.14 : (pinButton.isHovered ? 0.08 : 0.0)
+                pinButton.contentTintColor = NSColor.secondaryLabelColor.withAlphaComponent(tintAlpha)
+                pinButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(bgAlpha).cgColor
             }
 
-            closeButton.contentTintColor = NSColor.systemRed.withAlphaComponent(hovering ? 1 : 0.85)
-            closeButton.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(hovering ? 0.24 : 0.11).cgColor
+            if closeButton.isPressed {
+                closeButton.contentTintColor = .white
+                closeButton.layer?.backgroundColor = NSColor(srgbRed: 224.0 / 255.0, green: 68.0 / 255.0, blue: 62.0 / 255.0, alpha: 0.96).cgColor
+            } else if closeButton.isHovered {
+                closeButton.contentTintColor = .white
+                closeButton.layer?.backgroundColor = NSColor(srgbRed: 1.0, green: 95.0 / 255.0, blue: 87.0 / 255.0, alpha: 0.92).cgColor
+            } else {
+                closeButton.contentTintColor = NSColor.secondaryLabelColor.withAlphaComponent(hovering ? 0.78 : 0.52)
+                closeButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(hovering ? 0.06 : 0.0).cgColor
+            }
         }
     }
 
@@ -167,8 +216,10 @@ private final class PanelEdge: NSView {
     override func draw(_ dirtyRect: NSRect) {
         (customBackground ?? NSColor.windowBackgroundColor).setFill()
         bounds.fill()
-        NSColor.secondaryLabelColor.withAlphaComponent(hovering ? 0.8 : 0.35).setFill()
-        let grip = NSRect(x: bounds.midX - 12, y: bounds.midY - 1.5, width: 24, height: 3)
+        NSColor.separatorColor.withAlphaComponent(0.32).setFill()
+        NSRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5).fill()
+        NSColor.secondaryLabelColor.withAlphaComponent(hovering ? 0.54 : 0.26).setFill()
+        let grip = NSRect(x: bounds.midX - 14, y: bounds.midY - 1.5, width: 28, height: 3)
         NSBezierPath(roundedRect: grip, xRadius: 1.5, yRadius: 1.5).fill()
     }
 }

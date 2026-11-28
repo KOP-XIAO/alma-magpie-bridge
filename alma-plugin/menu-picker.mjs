@@ -14,7 +14,10 @@ const VALID_SELECTIONS = new Set([
   'floating',
   'close-floating',
   'demo-floating',
+  'toggle-service',
   'start-bridge',
+  'check-updates',
+  'sync-mod',
   'open-logs',
 ]);
 
@@ -59,7 +62,7 @@ export async function buildMenuPicker(cacheDir = defaultCache) {
   } finally { await rm(staging, { recursive: true, force: true }); }
 }
 
-async function showMenu({ signal, floatingOpen = false, bridgeOffline = false } = {}) {
+async function showMenu({ signal, floatingOpen = false, bridgeOffline = false, serviceEnabled = false } = {}) {
   if (signal?.aborted) return null;
   if (process.platform !== 'darwin') throw new Error('The Magpie chooser requires macOS.');
   const executable = await buildMenuPicker();
@@ -67,6 +70,7 @@ async function showMenu({ signal, floatingOpen = false, bridgeOffline = false } 
   const args = [];
   if (floatingOpen) args.push('--floating-open');
   if (bridgeOffline) args.push('--bridge-offline');
+  if (serviceEnabled) args.push('--service-enabled');
   let stdout;
   try { ({ stdout } = await exec(executable, args, { signal })); }
   catch (error) {
@@ -79,7 +83,7 @@ async function showMenu({ signal, floatingOpen = false, bridgeOffline = false } 
   throw new Error('The Magpie chooser returned an unknown selection.');
 }
 
-export function pickMagpieView({ signal, floatingOpen = false, bridgeOffline = false } = {}) {
-  pending ??= showMenu({ signal, floatingOpen, bridgeOffline }).finally(() => { pending = undefined; });
+export function pickMagpieView({ signal, floatingOpen = false, bridgeOffline = false, serviceEnabled = false } = {}) {
+  pending ??= showMenu({ signal, floatingOpen, bridgeOffline, serviceEnabled }).finally(() => { pending = undefined; });
   return pending;
 }

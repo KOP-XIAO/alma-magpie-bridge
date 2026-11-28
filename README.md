@@ -34,11 +34,23 @@ Local **GPUI-to-DOM shim & loopback bridge** that renders unmodified [`herdr-mag
 
 ## Installation (macOS)
 
-Requires **Node.js >= 20**, **git**, **curl**, and **Alma** (plus **Magpie** gateway running locally or configured in `mods/routing/config.json`).
+Requires **Alma** and **Magpie** gateway running locally (or demo mode).
 
-The compact status menu and independent floating window need Apple Command Line Tools (`xcrun --find swiftc`). `install-plugin` prebuilds both the menu helper and the floating window helper (`Magpie.app`); if Xcode Command Line Tools are installed later, opening either entry compiles automatically.
+- **Built-in embedded bridge**: needs zero extra setup once installed in Alma.
+- **Standalone background mode** *(optional, for access when Alma is closed)*, native compact menu, and independent floating window require **Node.js >= 20** and Apple Command Line Tools (`xcrun --find swiftc`). Native helpers compile automatically on first click if not prebuilt.
 
-### One-line Install
+### Recommended: Install & Update Directly Inside Alma
+
+1. Open **Alma → Settings → Plugins**, paste the GitHub repository URL and install:
+   ```text
+   https://github.com/KOP-XIAO/alma-magpie-bridge
+   ```
+2. Wait for the **● Magpie** status indicator in Alma chat (if `herdr-app` isn’t installed yet, click **Magpie → Sync herdr-magpie Mod**).
+3. **Zero-config by default**: Alma automatically hosts the local bridge on `http://127.0.0.1:3426` while open and tears it down cleanly on quit/refresh.
+4. **Optional standalone mode**: toggle **Keep Running Without Alma** in the Magpie menu (or enable `almaMagpie.keepBridgeRunning` in plugin settings) to install a LaunchAgent running on your system Node so `http://127.0.0.1:3426` and `alma-magpie pip` work even when Alma is closed.
+5. **Updates**: click **Check for Updates** in the Magpie menu, or update in **Alma → Settings → Plugins**. Updating the plugin also auto-restarts the standalone LaunchAgent if enabled.
+
+### Terminal One-line Install (CLI-first)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KOP-XIAO/alma-magpie-bridge/main/install.sh | bash
@@ -48,7 +60,7 @@ Optional environment overrides when running `install.sh`:
 - `HERDR_MAGPIE_REPO=dorokuma/herdr-magpie` (or a fork such as `KOP-XIAO/herdr-magpie`)
 - `HERDR_MAGPIE_REF=main` (or another branch/tag)
 
-### Manual Install
+### Manual Local Development Install
 
 ```bash
 git clone https://github.com/KOP-XIAO/alma-magpie-bridge.git ~/.local/share/alma-magpie-bridge
@@ -58,10 +70,10 @@ ln -sf ~/.local/share/alma-magpie-bridge/bin/alma-magpie.mjs ~/.local/bin/alma-m
 # Optional if herdr-app is NOT installed on this Mac:
 alma-magpie sync-mod
 
-# Optional: install Alma StatusBar status indicator plugin
+# Install full self-contained Alma plugin to ~/.config/alma/plugins/alma-magpie-bridge
 alma-magpie install-plugin
 
-# Start automatically in background via macOS LaunchAgent
+# Optional: start automatically in background via macOS LaunchAgent
 alma-magpie install-service
 ```
 
@@ -80,7 +92,7 @@ alma-magpie install-service
    alma-magpie open
    alma-magpie pip
    ```
-   **Keep open in this chat** pins the dock for that conversation. Docking uses the Alma Accessibility helper; if it cannot identify the Browser control, open the Browser tab manually. The floating window has no top title bar and remembers your moved/resized frame across launches (double-click the bottom bar to reset). Use the left pin button to toggle always-on-top, or the red close button (`⌘W` / `Esc`) in the bottom right (`⌘R` reloads the bridge view, and theme toggles synchronize automatically). The window stays visible while typing in the embedded Herdr tab. When no saved frame exists, the initial width follows the Alma sidebar, the last measured width, or a 420-point fallback, and initial height extends from below the menu bar to just above the macOS Dock. External links inside the panel open in your default browser. The Browser toolbar's built-in PiP button continues to use Alma's own mirror.
+   **Keep open in this chat** pins the dock for that conversation. Docking uses the Alma Accessibility helper; if it cannot identify the Browser control, open the Browser tab manually. The floating window has no top title bar and remembers your moved/resized frame across launches (double-click the bottom bar to reset). Its bottom bar features a left always-on-top pin toggle and a subtle circular close button (`⌘W` / `Esc`) that illuminates coral-red on hover (`⌘R` reloads the bridge view, and theme toggles synchronize automatically). The window stays visible while typing in the embedded Herdr tab. When no saved frame exists, the initial width follows the Alma sidebar, the last measured width, or a 420-point fallback, and initial height extends from below the menu bar to just above the macOS Dock. External links inside the panel open in your default browser. The Browser toolbar's built-in PiP button continues to use Alma's own mirror.
 
    For a native routing pane in the standalone Herdr app, select **Settings → Look → Layout → Magpie**, then **Routing**.
 3. To update `herdr-magpie` on a Mac without `herdr-app`:

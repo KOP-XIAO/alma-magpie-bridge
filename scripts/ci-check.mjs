@@ -14,9 +14,21 @@ function runStep(label, bin, args) {
   }
 }
 
-// 1. Version sync & hot-reload import hygiene
+// 1. Unified root manifest, version sync & hot-reload import hygiene
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "alma-plugin", "manifest.json"), "utf8"));
+const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
+if (fs.existsSync(path.join(ROOT, "alma-plugin", "manifest.json"))) {
+  throw new Error("Legacy alma-plugin/manifest.json should not exist when root manifest.json is active");
+}
+if (manifest.id !== "alma-magpie-bridge") {
+  throw new Error(`Expected manifest.id='alma-magpie-bridge', got '${manifest.id}'`);
+}
+if (manifest.name !== "Alma Magpie Bridge") {
+  throw new Error(`Expected manifest.name='Alma Magpie Bridge', got '${manifest.name}'`);
+}
+if (manifest.main !== "alma-plugin/main.js") {
+  throw new Error(`Expected manifest.main='alma-plugin/main.js', got '${manifest.main}'`);
+}
 if (pkg.version !== manifest.version) {
   throw new Error(`Version mismatch: package.json=${pkg.version}, manifest.json=${manifest.version}`);
 }
@@ -27,7 +39,7 @@ for (const name of fs.readdirSync(path.join(ROOT, "alma-plugin"))) {
     throw new Error(`Hardcoded static ?v=0.* tag found in alma-plugin/${name}`);
   }
 }
-console.log(`==> Version & import hygiene OK (v${pkg.version})`);
+console.log(`==> Manifest, naming & import hygiene OK (${manifest.name} v${pkg.version})`);
 
 // 2. Node test suite
 runStep("Node test suite", process.execPath, ["--test", "tests/*.test.mjs"]);

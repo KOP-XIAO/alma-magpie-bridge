@@ -1,21 +1,34 @@
-// Optional Alma UI plugin (`alma-plugin-api` v0.1.2 compatible):
-// Displays live Magpie routing / quota status in Alma's Status Bar, subscribes
-// to bridge SSE updates (with polling fallback), and opens Alma's docked
-// Browser or the independent floating window.
+// Alma UI plugin (`alma-plugin-api` v0.1.2 compatible):
+// Hosts or connects to the loopback bridge, displays live Magpie routing status
+// in Alma's Status Bar over SSE (with polling fallback), opens Alma's docked
+// Browser or the independent floating window, and supports one-click updates.
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:3426";
+const DEFAULT_GITHUB_MANIFEST_URL = "https://raw.githubusercontent.com/KOP-XIAO/alma-magpie-bridge/main/manifest.json";
+const REPO_URL = "https://github.com/KOP-XIAO/alma-magpie-bridge";
 const LAUNCH_LABEL = "com.alma-magpie.bridge";
+
+function resolveManifestLocation() {
+  const rootManifest = fileURLToPath(new URL("../manifest.json", import.meta.url));
+  if (existsSync(rootManifest)) {
+    return { manifestPath: rootManifest, pluginRoot: dirname(rootManifest) };
+  }
+  const localManifest = fileURLToPath(new URL("./manifest.json", import.meta.url));
+  return { manifestPath: localManifest, pluginRoot: dirname(localManifest) };
+}
 
 function readPluginVersion() {
   try {
-    return JSON.parse(readFileSync(new URL("./manifest.json", import.meta.url), "utf8")).version || "0.0.0";
+    const { manifestPath } = resolveManifestLocation();
+    return JSON.parse(readFileSync(manifestPath, "utf8")).version || "0.0.0";
   } catch {
     return "0.0.0";
   }
@@ -26,6 +39,30 @@ function versionedUrl(relPath) {
   let mtime = "0";
   try { mtime = String(Math.round(statSync(target).mtimeMs)); } catch { /* ignore */ }
   return `${target.href}?v=${encodeURIComponent(`${readPluginVersion()}-${mtime}`)}`;
+}
+
+function compareSemver(a, b) {
+  const pa = String(a || "0").replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = String(b || "0").replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+function parseLocalBridgeTarget(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:") return null;
+    if (!["127.0.0.1", "localhost", "[::1]", "::1"].includes(u.hostname)) return null;
+    return {
+      host: u.hostname === "::1" ? "[::1]" : u.hostname,
+      port: Number(u.port) || 3426,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function pickWindow(options) {
@@ -45,6 +82,7 @@ async function defaultFloatingRunning() {
 
 export async function activate(context, chooseWindow = pickWindow, services = {}) {
   const { ui, commands, settings, logger } = context;
+  const { pluginRoot } = resolveManifestLocation();
   const openImpl = services.openPreview ?? defaultOpenPreview;
   const checkFloatingRunning = services.isFloatingPanelRunning ?? defaultFloatingRunning;
   const runCmd = services.exec ?? ((bin, args, opts) => exec(bin, args, opts));
@@ -56,11 +94,14 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
   });
   statusItem.command = `${context.id}.almaMagpie.menu`;
   statusItem.text = "● Magpie";
-  statusItem.tooltip = "Connecting to alma-magpie-bridge…";
+  statusItem.tooltip = "Connecting to Alma Magpie Bridge…";
   statusItem.show();
 
   let disposed = false;
   let pendingPoll;
+  let runtimeTask = null;
+  let embeddedBridge = null;
+  let suppressSettingSync = false;
   const lifetime = new AbortController();
   let sampledUrl;
   let lastNotifySeq = -Infinity;
@@ -75,6 +116,44 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
   let sseRetryMs = 1000;
   let sseRetryTimer = null;
 
+  const getBridgeUrl = () => {
+    const raw = settings.get("almaMagpie.bridgeUrl", DEFAULT_BRIDGE_URL);
+    return String(raw || DEFAULT_BRIDGE_URL).replace(/\/$/, "");
+  };
+
+  const getAlmaApiBase = () => (
+    services.almaApiUrl || process.env.ALMA_API_URL || "http://localhost:23001"
+  ).replace(/\/$/, "");
+
+  const loadServiceManager = async () => {
+    if (services.serviceManager) return services.serviceManager;
+    return import(versionedUrl("../src/service-manager.mjs"));
+  };
+
+  const loadBridgeFactory = async () => {
+    if (services.createBridgeServer) return { createBridgeServer: services.createBridgeServer };
+    return import(versionedUrl("../src/server.mjs"));
+  };
+
+  const loadHostGuard = async () => {
+    if (services.resolveModLocation) return { resolveModLocation: services.resolveModLocation };
+    return import(versionedUrl("../src/host-guard.mjs"));
+  };
+
+  const loadModSync = async () => {
+    if (services.syncRoutingMod) return { syncRoutingMod: services.syncRoutingMod };
+    return import(versionedUrl("../src/mod-sync.mjs"));
+  };
+
+  const stopEmbeddedBridge = async () => {
+    const bridge = embeddedBridge;
+    embeddedBridge = null;
+    if (!bridge) return;
+    try { await bridge.close(); } catch (err) {
+      logger.warn(`Failed to close embedded Magpie bridge: ${err?.message || err}`);
+    }
+  };
+
   const stopSse = () => {
     if (sseRetryTimer) {
       clearTimeout(sseRetryTimer);
@@ -86,6 +165,130 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
       sseController.abort();
       sseController = null;
     }
+  };
+
+  const probeBridgeStatus = async (url) => {
+    try {
+      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(1200)]);
+      const res = await fetch(`${url}/api/status`, { signal });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  };
+
+  const resolvedPluginCli = () => {
+    const raw = join(pluginRoot, "bin", "alma-magpie.mjs");
+    try { return realpathSync(raw); } catch { return raw; }
+  };
+
+  const ensureBridgeRuntimeOnce = async () => {
+    if (disposed || services.manageBridge === false) return;
+    const url = getBridgeUrl();
+    const target = parseLocalBridgeTarget(url);
+    if (!target) return;
+
+    const currentVersion = readPluginVersion();
+    const keepStandalone = Boolean(settings.get("almaMagpie.keepBridgeRunning", false)) && process.platform === "darwin";
+    const live = await probeBridgeStatus(url);
+    if (disposed) return;
+
+    if (keepStandalone) {
+      await stopEmbeddedBridge();
+      const mgr = await loadServiceManager();
+      const info = mgr.getLaunchAgentInfo();
+      const expectedCli = resolvedPluginCli();
+      let actualCli = info.scriptPath;
+      try { if (actualCli) actualCli = realpathSync(actualCli); } catch { /* keep raw */ }
+      const pointsHere = info.installed && actualCli === expectedCli;
+
+      if (!info.installed || !pointsHere || !live?.ok) {
+        const { resolveModLocation } = await loadHostGuard();
+        const { modDir } = resolveModLocation();
+        if (!existsSync(join(modDir, "main.js"))) {
+          logger.warn(`Cannot start standalone Magpie bridge: missing routing mod in ${modDir}`);
+          return;
+        }
+        try {
+          await mgr.installLaunchAgent({
+            rootDir: pluginRoot,
+            host: target.host,
+            port: target.port,
+            modDir,
+            linkCli: true,
+          });
+          sseBootId = "";
+          stopSse();
+        } catch (err) {
+          logger.warn(`Standalone LaunchAgent setup failed (${err?.message || err}); falling back to embedded bridge.`);
+          await startEmbeddedBridge(target);
+        }
+        return;
+      }
+
+      if (live?.version && live.version !== currentVersion) {
+        try {
+          await mgr.restartLaunchAgent();
+          sseBootId = "";
+          stopSse();
+        } catch (err) {
+          logger.warn(`Failed to restart updated LaunchAgent: ${err?.message || err}`);
+        }
+      }
+      return;
+    }
+
+    if (live?.ok) {
+      if (process.platform === "darwin" && !embeddedBridge) {
+        try {
+          const mgr = await loadServiceManager();
+          const info = mgr.getLaunchAgentInfo();
+          const expectedCli = resolvedPluginCli();
+          let actualCli = info.scriptPath;
+          try { if (actualCli) actualCli = realpathSync(actualCli); } catch { /* keep raw */ }
+          if (info.installed && actualCli === expectedCli && live.version && live.version !== currentVersion) {
+            await mgr.restartLaunchAgent();
+            sseBootId = "";
+            stopSse();
+          }
+        } catch { /* ignore external bridge inspection failure */ }
+      }
+      return;
+    }
+
+    await startEmbeddedBridge(target);
+  };
+
+  const startEmbeddedBridge = async (target) => {
+    if (disposed || embeddedBridge) return;
+    try {
+      const { resolveModLocation } = await loadHostGuard();
+      const { modDir } = resolveModLocation();
+      if (!existsSync(join(modDir, "main.js"))) {
+        logger.warn(`Embedded Magpie bridge waiting for routing mod in: ${modDir}`);
+        return;
+      }
+      const { createBridgeServer } = await loadBridgeFactory();
+      const bridge = createBridgeServer({ host: target.host, port: target.port, modDir });
+      await bridge.listen();
+      if (disposed) {
+        await bridge.close();
+        return;
+      }
+      embeddedBridge = bridge;
+      logger.info?.(`Embedded Alma Magpie Bridge v${readPluginVersion()} listening at http://${target.host}:${target.port}`);
+    } catch (err) {
+      logger.warn(`Embedded Magpie bridge failed to start: ${err?.message || err}`);
+    }
+  };
+
+  const ensureBridgeRuntime = () => {
+    if (disposed || services.manageBridge === false) return Promise.resolve();
+    if (!runtimeTask) {
+      runtimeTask = ensureBridgeRuntimeOnce().finally(() => { runtimeTask = null; });
+    }
+    return runtimeTask;
   };
 
   const observeNotification = (payload, url, { baseline: forceBaseline = false } = {}) => {
@@ -123,11 +326,6 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
     return ui.showNotification(`${n.title || "Magpie"}: ${n.body || ""}`, { type });
   };
 
-  const getBridgeUrl = () => {
-    const raw = settings.get("almaMagpie.bridgeUrl", DEFAULT_BRIDGE_URL);
-    return String(raw || DEFAULT_BRIDGE_URL).replace(/\/$/, "");
-  };
-
   const renderStatus = (data) => {
     if (!data?.ok) {
       statusItem.text = "○ Magpie";
@@ -149,9 +347,10 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
     else if (rs.recentErr || rs.lowQuota) statusItem.text = "⚠ Magpie";
     else statusItem.text = "● Magpie";
 
+    const modeSuffix = embeddedBridge ? "embedded" : "background";
     statusItem.tooltip = badges.length
-      ? `Magpie: ${badges.join(" · ")} — click to choose a window`
-      : "Magpie Routing healthy — click to choose a window";
+      ? `Alma Magpie Bridge (${modeSuffix}): ${badges.join(" · ")} — click for menu`
+      : `Alma Magpie Bridge (${modeSuffix}) healthy — click for menu`;
   };
 
   const handleSseEvent = async (eventName, rawData, url) => {
@@ -284,44 +483,182 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
 
   const open = async (options = {}) => {
     try {
+      await ensureBridgeRuntime();
+      if (disposed) return;
       const hint = await openImpl(getBridgeUrl(), options);
       if (hint && !disposed) ui.showNotification(hint, { type: "info" });
     } catch (err) {
       if (disposed) return;
-      logger.warn(`Failed to open Alma Preview: ${err.message}`);
+      logger.warn(`Failed to open Alma Magpie Bridge: ${err.message}`);
       ui.showWarning(`Could not open Magpie in Alma: ${err.message}`);
+    }
+  };
+
+  const persistKeepBridgeSetting = async (value) => {
+    suppressSettingSync = true;
+    try {
+      if (typeof settings.update === "function") {
+        await settings.update("almaMagpie.keepBridgeRunning", Boolean(value));
+        return;
+      }
+      const api = getAlmaApiBase();
+      await fetch(`${api}/api/plugins/${encodeURIComponent(context.id)}/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ "almaMagpie.keepBridgeRunning": Boolean(value) }),
+      });
+    } catch (err) {
+      logger.warn(`Could not persist keepBridgeRunning setting: ${err?.message || err}`);
+    } finally {
+      suppressSettingSync = false;
+    }
+  };
+
+  const toggleBackgroundService = async () => {
+    if (process.platform !== "darwin") {
+      ui.showWarning("Standalone LaunchAgent mode is only supported on macOS.");
+      return;
+    }
+    const url = getBridgeUrl();
+    const target = parseLocalBridgeTarget(url) || { host: "127.0.0.1", port: 3426 };
+    try {
+      const mgr = await loadServiceManager();
+      const info = mgr.getLaunchAgentInfo();
+      if (info.installed) {
+        await mgr.uninstallLaunchAgent();
+        await persistKeepBridgeSetting(false);
+        sseBootId = "";
+        stopSse();
+        await ensureBridgeRuntime();
+        await pollOnce();
+        if (!disposed) {
+          ui.showNotification("Disabled standalone background service; using embedded bridge while Alma is open.", { type: "info" });
+        }
+      } else {
+        await stopEmbeddedBridge();
+        await mgr.installLaunchAgent({
+          rootDir: pluginRoot,
+          host: target.host,
+          port: target.port,
+          linkCli: true,
+        });
+        await persistKeepBridgeSetting(true);
+        sseBootId = "";
+        stopSse();
+        await pollOnce();
+        if (!disposed) {
+          ui.showNotification("Enabled standalone background service; Magpie Bridge now stays reachable when Alma is closed.", { type: "info" });
+        }
+      }
+    } catch (err) {
+      if (!disposed) ui.showWarning(`Could not toggle standalone background service: ${err?.message || err}`);
     }
   };
 
   const startBridgeService = async () => {
     const plistPath = join(homedir(), "Library", "LaunchAgents", `${LAUNCH_LABEL}.plist`);
-    if (!existsSync(plistPath)) {
-      ui.showWarning("Bridge LaunchAgent is not installed. Run `alma-magpie install-service` in Terminal.");
-      return;
-    }
-    try {
-      const uid = typeof process.getuid === "function" ? process.getuid() : null;
-      if (uid != null) {
-        try {
-          await runCmd("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCH_LABEL}`], { timeout: 5000 });
-        } catch {
-          await runCmd("launchctl", ["bootstrap", `gui/${uid}`, plistPath], { timeout: 5000 });
+    if (existsSync(plistPath)) {
+      try {
+        const uid = typeof process.getuid === "function" ? process.getuid() : null;
+        if (uid != null) {
+          try {
+            await runCmd("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCH_LABEL}`], { timeout: 5000 });
+          } catch {
+            await runCmd("launchctl", ["bootstrap", `gui/${uid}`, plistPath], { timeout: 5000 });
+          }
+        } else {
+          await runCmd("launchctl", ["load", "-w", plistPath], { timeout: 5000 });
         }
-      } else {
-        await runCmd("launchctl", ["load", "-w", plistPath], { timeout: 5000 });
+        sseBootId = "";
+        stopSse();
+        await pollOnce();
+        if (!disposed) ui.showNotification("Restarted Alma Magpie Bridge background service.", { type: "info" });
+        return;
+      } catch (err) {
+        if (!disposed) ui.showWarning(`Failed to start Magpie background service: ${err.message}`);
+        return;
       }
-      stopSse();
-      await pollOnce();
-      if (!disposed) ui.showNotification("Started alma-magpie-bridge background service.", { type: "info" });
+    }
+    await ensureBridgeRuntime();
+    await pollOnce();
+    if (!disposed && latestData?.ok) {
+      ui.showNotification("Started embedded Alma Magpie Bridge.", { type: "info" });
+    } else if (!disposed) {
+      ui.showWarning("Bridge could not start. Run `alma-magpie doctor` or sync herdr-magpie first.");
+    }
+  };
+
+  const checkForUpdates = async () => {
+    const api = getAlmaApiBase();
+    const current = readPluginVersion();
+    try {
+      const checkRes = await fetch(`${api}/api/plugins/updates`, {
+        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(15000)]),
+      });
+      if (!checkRes.ok) throw new Error(`Alma plugin update check returned HTTP ${checkRes.status}`);
+      const { updates = [] } = await checkRes.json();
+      const pending = updates.find((u) => u.pluginId === context.id);
+      if (pending) {
+        if (!disposed) {
+          ui.showNotification(`Updating Alma Magpie Bridge (${pending.currentVersion} → ${pending.latestVersion})…`, { type: "info" });
+        }
+        const updateRes = await fetch(`${api}/api/plugins/${encodeURIComponent(context.id)}/update`, {
+          method: "POST",
+          signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(60000)]),
+        });
+        if (!updateRes.ok) {
+          const body = await updateRes.json().catch(() => ({}));
+          throw new Error(body.error || `HTTP ${updateRes.status}`);
+        }
+        if (!disposed) {
+          ui.showNotification(`Updated Alma Magpie Bridge to v${pending.latestVersion}.`, { type: "info" });
+        }
+        return;
+      }
+
+      const metaRes = await fetch(`${api}/api/plugins/${encodeURIComponent(context.id)}`, {
+        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)]),
+      }).catch(() => null);
+      const pluginMeta = metaRes?.ok ? await metaRes.json().catch(() => null) : null;
+      if (!pluginMeta?.installUrl) {
+        const remoteRes = await fetch(DEFAULT_GITHUB_MANIFEST_URL, {
+          signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(8000)]),
+        }).catch(() => null);
+        const remote = remoteRes?.ok ? await remoteRes.json().catch(() => null) : null;
+        if (remote?.version && compareSemver(current, remote.version) < 0) {
+          if (!disposed) {
+            ui.showWarning(`Alma Magpie Bridge v${remote.version} is available (currently v${current}). Reinstall from ${REPO_URL} in Settings → Plugins for in-app one-click updates.`);
+          }
+          return;
+        }
+      }
+      if (!disposed) {
+        ui.showNotification(`Alma Magpie Bridge v${current} is up to date.`, { type: "info" });
+      }
     } catch (err) {
-      if (!disposed) ui.showWarning(`Failed to start Magpie bridge: ${err.message}`);
+      if (!disposed) ui.showWarning(`Update check failed: ${err?.message || err}`);
+    }
+  };
+
+  const syncMod = async () => {
+    try {
+      if (!disposed) ui.showNotification("Syncing herdr-magpie routing mod…", { type: "info" });
+      const { syncRoutingMod } = await loadModSync();
+      const result = await syncRoutingMod();
+      await ensureBridgeRuntime();
+      await pollOnce();
+      if (!disposed) {
+        ui.showNotification(`Synced herdr-magpie${result.version ? ` (${result.version})` : ""} to ${result.destDir}.`, { type: "info" });
+      }
+    } catch (err) {
+      if (!disposed) ui.showWarning(`Failed to sync herdr-magpie mod: ${err?.message || err}`);
     }
   };
 
   const openBridgeLogs = async () => {
     const logPath = join(homedir(), "Library", "Logs", "alma-magpie-bridge.log");
     if (!existsSync(logPath)) {
-      ui.showWarning(`Bridge log not found at ${logPath}`);
+      ui.showWarning(`Standalone service log not found at ${logPath}. (Embedded bridge logs appear in Alma’s native.log.)`);
       return;
     }
     try {
@@ -332,10 +669,19 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
   };
 
   const openDisp = commands.register("almaMagpie.open", {
-    title: "Magpie Routing: Open Sidebar", handler: () => open(),
+    title: "Alma Magpie Bridge: Open Sidebar", handler: () => open(),
   });
   const pipDisp = commands.register("almaMagpie.pip", {
-    title: "Magpie Routing: Open Floating Window", handler: () => open({ pip: true }),
+    title: "Alma Magpie Bridge: Open Floating Window", handler: () => open({ pip: true }),
+  });
+  const updateDisp = commands.register("almaMagpie.checkUpdates", {
+    title: "Alma Magpie Bridge: Check for Updates", handler: () => checkForUpdates(),
+  });
+  const syncDisp = commands.register("almaMagpie.syncMod", {
+    title: "Alma Magpie Bridge: Sync herdr-magpie Mod", handler: () => syncMod(),
+  });
+  const toggleBgDisp = commands.register("almaMagpie.toggleBackgroundService", {
+    title: "Alma Magpie Bridge: Toggle Standalone Background Service", handler: () => toggleBackgroundService(),
   });
 
   let choosingWindow = false;
@@ -345,40 +691,62 @@ export async function activate(context, chooseWindow = pickWindow, services = {}
     try {
       const floatingOpen = await checkFloatingRunning().catch(() => false);
       const bridgeOffline = !latestData?.ok;
-      const picked = await chooseWindow({ signal: lifetime.signal, floatingOpen, bridgeOffline });
+      let serviceEnabled = Boolean(settings.get("almaMagpie.keepBridgeRunning", false));
+      if (process.platform === "darwin" && services.manageBridge !== false) {
+        try { serviceEnabled = (await loadServiceManager()).getLaunchAgentInfo().installed; } catch { /* fallback */ }
+      }
+      const picked = await chooseWindow({ signal: lifetime.signal, floatingOpen, bridgeOffline, serviceEnabled });
       if (disposed || !picked) return;
       if (picked === "sidebar") await open();
       else if (picked === "floating") await open({ pip: true });
       else if (picked === "close-floating") await open({ pip: true, action: "close" });
       else if (picked === "demo-floating") await open({ pip: true, demo: true });
+      else if (picked === "toggle-service") await toggleBackgroundService();
       else if (picked === "start-bridge") await startBridgeService();
+      else if (picked === "check-updates") await checkForUpdates();
+      else if (picked === "sync-mod") await syncMod();
       else if (picked === "open-logs") await openBridgeLogs();
     } catch (err) {
       if (disposed) return;
-      logger.warn(`Magpie window menu failed: ${err.message}`);
-      ui.showWarning(`Could not use the Magpie menu. Use “Magpie Routing: Open Sidebar” or “Magpie Routing: Open Floating Window” from Alma’s command palette. ${err.message}`);
+      logger.warn(`Alma Magpie Bridge menu failed: ${err.message}`);
+      ui.showWarning(`Could not use the Magpie menu. Use “Alma Magpie Bridge: Open Sidebar” or “Alma Magpie Bridge: Open Floating Window” from Alma’s command palette. ${err.message}`);
     } finally {
       choosingWindow = false;
     }
   };
   const cmdDisp = commands.register("almaMagpie.menu", {
-    title: "Magpie Routing: Choose Window", handler: showActions,
+    title: "Alma Magpie Bridge: Choose Window", handler: showActions,
   });
 
+  const settingsDisp = typeof settings.onDidChange === "function"
+    ? settings.onDidChange(({ key }) => {
+      if (disposed || suppressSettingSync) return;
+      if (key === "almaMagpie.keepBridgeRunning" || key === "almaMagpie.bridgeUrl") {
+        ensureBridgeRuntime().then(() => pollOnce()).catch(() => {});
+      }
+    })
+    : null;
+
+  await ensureBridgeRuntime();
   pollOnce();
   const timer = setInterval(pollOnce, 3000);
 
   return {
-    dispose: () => {
+    dispose: async () => {
       if (disposed) return;
       disposed = true;
       clearInterval(timer);
       stopSse();
       lifetime.abort();
+      settingsDisp?.dispose?.();
       openDisp.dispose();
       pipDisp.dispose();
+      updateDisp.dispose();
+      syncDisp.dispose();
+      toggleBgDisp.dispose();
       cmdDisp.dispose();
       statusItem.dispose();
+      await stopEmbeddedBridge();
     },
   };
 }

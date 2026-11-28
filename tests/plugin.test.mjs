@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
 import { setImmediate as settle } from 'node:timers/promises';
 import { activate } from '../alma-plugin/main.js';
+import { createTestModDir } from './fixture.mjs';
 
 const sample = (lastNotify, routing = {}) => Response.json({
   ok: true, lastNotify, shared: { 'routing.status': routing },
@@ -19,6 +22,7 @@ async function host(t, first, extraServices = {}) {
   const openPreview = t.mock.fn(async () => undefined);
   const isFloatingPanelRunning = t.mock.fn(async () => false);
   const exec = t.mock.fn(async () => ({ stdout: '', stderr: '' }));
+  const syncRoutingMod = t.mock.fn(async () => ({ repo: 'dorokuma/herdr-magpie', ref: 'main', destDir: '/tmp/mod', version: '0.6.1' }));
   const interval = t.mock.method(globalThis, 'setInterval', () => undefined);
   const notifications = [];
   const commands = new Map();
@@ -29,9 +33,12 @@ async function host(t, first, extraServices = {}) {
     return responses.shift();
   });
   const context = {
-    id: 'alma-magpie-status',
-    settings: { get: (key, fallback) => settings.get(key) ?? fallback },
-    logger: { warn() {} },
+    id: 'alma-magpie-bridge',
+    settings: {
+      get: (key, fallback) => settings.get(key) ?? fallback,
+      update: async (key, val) => settings.set(key, val),
+    },
+    logger: { info() {}, warn() {} },
     commands: { execute, register(id, command) {
       const key = `${context.id}.${id}`;
       commands.set(key, command.handler);
@@ -47,7 +54,14 @@ async function host(t, first, extraServices = {}) {
       showWarning,
     },
   };
-  const services = { openPreview, isFloatingPanelRunning, exec, ...extraServices };
+  const services = {
+    manageBridge: false,
+    openPreview,
+    isFloatingPanelRunning,
+    exec,
+    syncRoutingMod,
+    ...extraServices,
+  };
   const plugin = await activate(context, chooseWindow, services);
   t.after(() => plugin.dispose());
   await settle();
@@ -55,8 +69,19 @@ async function host(t, first, extraServices = {}) {
   const poll = response => { responses.push(response); return tick(); };
   return {
     plugin, buttons, commands, notifications, settings, tick, poll, responses,
-    fetch, chooseWindow, showWarning, execute, openPreview, isFloatingPanelRunning, exec,
+    fetch, chooseWindow, showWarning, execute, openPreview, isFloatingPanelRunning, exec, syncRoutingMod,
   };
+}
+
+async function freeEphemeralPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
 }
 
 test('first successful sample establishes the alert baseline and repeats stay silent', async t => {
@@ -95,7 +120,7 @@ test('overlapping scheduled polls share one request and a disposed plugin ignore
   await settle();
   assert.equal(h.fetch.mock.callCount(), 2);
   const previousStatus = h.buttons[0].text;
-  h.plugin.dispose();
+  await h.plugin.dispose();
   assert.equal(h.fetch.mock.calls.at(-1).arguments[1].signal.aborted, true);
   release(sample(alert(10), { recentErr: true }));
   await Promise.all([a, b]);
@@ -108,13 +133,20 @@ test('overlapping scheduled polls share one request and a disposed plugin ignore
 test('the single Magpie button dispatches native and extended choices directly without prefix mismatch', async t => {
   const h = await host(t, sample(null));
   assert.deepEqual(h.buttons.map(b => [b.text, b.visible, b.command]), [
-    ['● Magpie', true, 'alma-magpie-status.almaMagpie.menu'],
+    ['● Magpie', true, 'alma-magpie-bridge.almaMagpie.menu'],
   ]);
-  for (const cmd of ['almaMagpie.open', 'almaMagpie.pip', 'almaMagpie.menu']) {
-    assert.ok(h.commands.has(`alma-magpie-status.${cmd}`));
+  for (const cmd of [
+    'almaMagpie.open',
+    'almaMagpie.pip',
+    'almaMagpie.menu',
+    'almaMagpie.checkUpdates',
+    'almaMagpie.syncMod',
+    'almaMagpie.toggleBackgroundService',
+  ]) {
+    assert.ok(h.commands.has(`alma-magpie-bridge.${cmd}`));
   }
   const menu = h.commands.get(h.buttons[0].command);
-  for (const picked of ['sidebar', 'floating', 'close-floating', 'demo-floating', null, 'unrelated.command']) {
+  for (const picked of ['sidebar', 'floating', 'close-floating', 'demo-floating', 'sync-mod', null, 'unrelated.command']) {
     h.chooseWindow.mock.mockImplementationOnce(async () => picked);
     await menu();
   }
@@ -123,6 +155,7 @@ test('the single Magpie button dispatches native and extended choices directly w
     h.openPreview.mock.calls.map(c => c.arguments[1]),
     [{}, { pip: true }, { pip: true, action: 'close' }, { pip: true, demo: true }]
   );
+  assert.equal(h.syncRoutingMod.mock.callCount(), 1);
   assert.equal(h.showWarning.mock.callCount(), 0);
 });
 
@@ -149,7 +182,7 @@ test('repeated clicks open one menu and a late choice after disposal is ignored'
   assert.equal(h.chooseWindow.mock.callCount(), 1);
   const { signal } = h.chooseWindow.mock.calls[0].arguments[0];
   assert.equal(signal.aborted, false);
-  h.plugin.dispose();
+  await h.plugin.dispose();
   assert.equal(signal.aborted, true);
   finish('floating');
   await pending;
@@ -196,9 +229,63 @@ test('SSE updates status immediately and sequential notifications deliver burst 
   ]);
 });
 
-test('package.json matches manifest.json version and plugin imports contain no hardcoded ?v=0.* tags', () => {
+test('check-updates queries Alma plugin update API and triggers one-click update when available', async t => {
+  const h = await host(t, sample(null));
+  h.responses.push(
+    Response.json({
+      updates: [{ pluginId: 'alma-magpie-bridge', currentVersion: '0.4.0', latestVersion: '0.4.1' }],
+    }),
+    Response.json({ id: 'alma-magpie-bridge', version: '0.4.1' })
+  );
+  const menu = h.commands.get(h.buttons[0].command);
+  h.chooseWindow.mock.mockImplementationOnce(async () => 'check-updates');
+  await menu();
+  assert.equal(h.fetch.mock.calls[1].arguments[0], 'http://localhost:23001/api/plugins/updates');
+  assert.equal(h.fetch.mock.calls[2].arguments[0], 'http://localhost:23001/api/plugins/alma-magpie-bridge/update');
+  assert.equal(h.fetch.mock.calls[2].arguments[1].method, 'POST');
+  assert.deepEqual(h.notifications.map(n => n.message), [
+    'Updating Alma Magpie Bridge (0.4.0 → 0.4.1)…',
+    'Updated Alma Magpie Bridge to v0.4.1.',
+  ]);
+});
+
+test('embedded bridge starts automatically when no external server exists and frees its port on dispose', async t => {
+  const modDir = createTestModDir(t);
+  const appHome = path.dirname(path.dirname(modDir));
+  const port = await freeEphemeralPort();
+  const settings = new Map([['almaMagpie.bridgeUrl', `http://127.0.0.1:${port}`]]);
+  const context = {
+    id: 'alma-magpie-bridge',
+    settings: { get: (k, f) => settings.get(k) ?? f },
+    logger: { info() {}, warn() {} },
+    commands: { register: () => ({ dispose() {} }) },
+    ui: {
+      createStatusBarItem: () => ({ show() {}, dispose() {} }),
+      showNotification() {},
+      showWarning() {},
+    },
+  };
+  const plugin = await activate(context, async () => null, {
+    sse: false,
+    manageBridge: true,
+    resolveModLocation: () => ({ modDir, appHome }),
+  });
+  const res = await fetch(`http://127.0.0.1:${port}/api/status`);
+  assert.equal(res.status, 200);
+  const status = await res.json();
+  assert.equal(status.ok, true);
+
+  await plugin.dispose();
+  await assert.rejects(() => fetch(`http://127.0.0.1:${port}/api/status`));
+});
+
+test('package.json matches root manifest.json identity, version and plugin import hygiene', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  const manifest = JSON.parse(fs.readFileSync(new URL('../alma-plugin/manifest.json', import.meta.url), 'utf8'));
+  const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  assert.equal(fs.existsSync(new URL('../alma-plugin/manifest.json', import.meta.url)), false);
+  assert.equal(manifest.id, 'alma-magpie-bridge');
+  assert.equal(manifest.name, 'Alma Magpie Bridge');
+  assert.equal(manifest.main, 'alma-plugin/main.js');
   assert.equal(pkg.version, manifest.version);
   for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
     if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;

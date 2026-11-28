@@ -2,31 +2,29 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
 import {
   resolveMagpieBinary,
   resolveMagpieProvidersPath,
   resolveModLocation,
 } from "../src/host-guard.mjs";
+import { syncRoutingMod } from "../src/mod-sync.mjs";
 import { createBridgeServer } from "../src/server.mjs";
+import {
+  getLaunchAgentInfo,
+  installLaunchAgent,
+  LAUNCH_LABEL,
+  resolveNodeBinary,
+  uninstallLaunchAgent,
+} from "../src/service-manager.mjs";
 import { openPreview } from "../alma-plugin/open-preview.mjs";
 
 const SELF_BIN = fs.realpathSync(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.dirname(path.dirname(SELF_BIN));
-const LAUNCH_LABEL = "com.alma-magpie.bridge";
-const PLUGIN_FILES = [
-  "FloatingPanel.swift",
-  "MenuPicker.swift",
-  "floating-panel.mjs",
-  "menu-picker.mjs",
-  "open-preview.mjs",
-  "main.js",
-  "manifest.json",
-];
+const PLUGIN_ID = "alma-magpie-bridge";
+const LEGACY_PLUGIN_ID = "alma-magpie-status";
 
 function readPackageVersion() {
   try {
@@ -81,22 +79,14 @@ Usage:
 `);
 }
 
-function xmlEscape(s) {
-  return String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
-function copyTreePreservingConfig(srcDir, destDir) {
+function copyTree(srcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const src = path.join(srcDir, entry.name);
     const dst = path.join(destDir, entry.name);
     if (entry.isDirectory()) {
-      copyTreePreservingConfig(src, dst);
+      copyTree(src, dst);
     } else if (entry.isFile()) {
-      if (entry.name === "config.json" && fs.existsSync(dst)) continue;
       const tmp = path.join(destDir, `.${entry.name}.tmp`);
       fs.copyFileSync(src, tmp);
       fs.renameSync(tmp, dst);
@@ -104,27 +94,11 @@ function copyTreePreservingConfig(srcDir, destDir) {
   }
 }
 
-function isTcpPortListening(host, port) {
-  return new Promise((resolve) => {
-    const sock = net.createConnection({ host, port });
-    const done = (listening) => {
-      sock.removeAllListeners();
-      sock.destroy();
-      resolve(listening);
-    };
-    sock.setTimeout(300);
-    sock.once("connect", () => done(true));
-    sock.once("timeout", () => done(false));
-    sock.once("error", () => done(false));
-  });
-}
-
-async function waitForPortRelease(host, port, attempts = 12) {
-  for (let i = 0; i < attempts; i += 1) {
-    if (!(await isTcpPortListening(host, port))) return true;
-    await delay(100);
-  }
-  return !(await isTcpPortListening(host, port));
+function copyFileAtomic(src, dst) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  const tmp = path.join(path.dirname(dst), `.${path.basename(dst)}.tmp`);
+  fs.copyFileSync(src, tmp);
+  fs.renameSync(tmp, dst);
 }
 
 async function cmdStart(flags) {
@@ -179,206 +153,68 @@ async function cmdStatus(flags) {
 }
 
 async function cmdSyncMod(flags) {
-  if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(flags.repo)) {
-    console.error(`Invalid --repo value: ${flags.repo}`);
-    process.exit(1);
-  }
-  const xdg = process.env.XDG_CONFIG_HOME;
-  const defaultRoot = process.env.HERDR_APP_HOME
-    ? path.resolve(process.env.HERDR_APP_HOME)
-    : (xdg && path.isAbsolute(xdg) ? path.join(xdg, "herdr-app") : path.join(os.homedir(), ".config", "herdr-app"));
-  const destDir = flags.dest
-    ? path.resolve(flags.dest)
-    : path.join(defaultRoot, "mods", "routing");
-
-  const refEnc = encodeURIComponent(flags.ref);
-  const candidates = [
-    `https://github.com/${flags.repo}/archive/refs/heads/${refEnc}.tar.gz`,
-    `https://github.com/${flags.repo}/archive/refs/tags/${refEnc}.tar.gz`,
-  ];
-
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alma-magpie-sync-"));
-  const tgz = path.join(tmpRoot, "archive.tar.gz");
   try {
-    let downloaded = false;
-    for (const url of candidates) {
-      const dl = spawnSync("curl", ["-fsSL", "--max-time", "30", "-o", tgz, url], { encoding: "utf8" });
-      if (dl.status === 0 && fs.existsSync(tgz)) {
-        downloaded = true;
-        break;
-      }
-    }
-    if (!downloaded) {
-      console.error(`Failed to download herdr-magpie from ${flags.repo} (${flags.ref}).`);
-      process.exit(1);
-    }
-
-    const extractDir = path.join(tmpRoot, "out");
-    fs.mkdirSync(extractDir, { recursive: true });
-    const untar = spawnSync("tar", ["-xzf", tgz, "-C", extractDir], { encoding: "utf8" });
-    if (untar.status !== 0) {
-      console.error(`tar extraction failed: ${untar.stderr || ""}`);
-      process.exit(1);
-    }
-
-    const topDirs = fs.readdirSync(extractDir).filter((n) => fs.statSync(path.join(extractDir, n)).isDirectory());
-    const routingSrc = topDirs.length ? path.join(extractDir, topDirs[0], "mods", "routing") : "";
-    if (!routingSrc || !fs.existsSync(path.join(routingSrc, "main.js"))) {
-      console.error(`Archive from ${flags.repo}@${flags.ref} does not contain mods/routing/main.js.`);
-      process.exit(1);
-    }
-
-    copyTreePreservingConfig(routingSrc, destDir);
-    console.log(`Synced herdr-magpie (${flags.repo}@${flags.ref}) -> ${destDir}`);
-  } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    const result = await syncRoutingMod({
+      repo: flags.repo,
+      ref: flags.ref,
+      dest: flags.dest,
+    });
+    console.log(`Synced herdr-magpie (${result.repo}@${result.ref}) -> ${result.destDir}`);
+  } catch (err) {
+    console.error(err?.message || err);
+    process.exit(1);
   }
 }
 
 async function cmdInstallService(flags) {
-  if (process.platform !== "darwin") {
-    console.error("install-service is currently for macOS LaunchAgents only.");
+  try {
+    const res = await installLaunchAgent({
+      rootDir: ROOT_DIR,
+      port: flags.port,
+      host: flags.host,
+      modDir: flags.modDir,
+      demo: flags.demo,
+      magpieUrl: flags.magpieUrl,
+    });
+    console.log(`Installed & started LaunchAgent: ${res.plistPath}`);
+    console.log(`Bridge URL: ${res.url}${res.healthVersion ? ` (v${res.healthVersion} ready)` : ""}`);
+    console.log(`Node:       ${res.nodeBin}`);
+    console.log(`Logs:       ${res.logPath}`);
+  } catch (err) {
+    console.error(err?.message || err);
     process.exit(1);
   }
-  const { modDir } = resolveModLocation(flags.modDir);
-  if (!fs.existsSync(path.join(modDir, "main.js"))) {
-    console.error(`Could not find mods/routing/main.js in: ${modDir}`);
-    console.error("Run `alma-magpie sync-mod` first, then run `alma-magpie install-service`.");
-    process.exit(1);
-  }
-
-  const agentsDir = path.join(os.homedir(), "Library", "LaunchAgents");
-  const logsDir = path.join(os.homedir(), "Library", "Logs");
-  fs.mkdirSync(agentsDir, { recursive: true });
-  fs.mkdirSync(logsDir, { recursive: true });
-
-  const plistPath = path.join(agentsDir, `${LAUNCH_LABEL}.plist`);
-  const logPath = path.join(logsDir, "alma-magpie-bridge.log");
-  const progArgs = [process.execPath, SELF_BIN, "start", "--port", String(flags.port), "--mod-dir", modDir];
-  if (flags.demo) progArgs.push("--demo");
-  if (flags.magpieUrl) progArgs.push("--magpie-url", flags.magpieUrl);
-
-  const pathParts = [
-    path.dirname(process.execPath),
-    path.join(os.homedir(), ".local", "bin"),
-    path.join(os.homedir(), ".cargo", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/usr/bin",
-    "/bin",
-  ];
-  const servicePath = [...new Set(pathParts.filter(Boolean))].join(":");
-
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${LAUNCH_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-${progArgs.map((a) => `    <string>${xmlEscape(a)}</string>`).join("\n")}
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>${xmlEscape(servicePath)}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${xmlEscape(logPath)}</string>
-  <key>StandardErrorPath</key>
-  <string>${xmlEscape(logPath)}</string>
-</dict>
-</plist>
-`;
-
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  if (uid != null) {
-    spawnSync("launchctl", ["bootout", `gui/${uid}`, plistPath], { encoding: "utf8" });
-  }
-  spawnSync("launchctl", ["unload", plistPath], { encoding: "utf8" });
-
-  const released = await waitForPortRelease(flags.host, flags.port);
-  if (!released) {
-    console.error(`Port ${flags.host}:${flags.port} is already occupied by another process.`);
-    console.error(`Stop the existing process (check with \`lsof -iTCP:${flags.port} -sTCP:LISTEN\`) before installing LaunchAgent.`);
-    process.exit(1);
-  }
-
-  const tmpPlist = path.join(agentsDir, `.${LAUNCH_LABEL}.plist.tmp`);
-  fs.writeFileSync(tmpPlist, plist);
-  fs.renameSync(tmpPlist, plistPath);
-
-  let started = false;
-  let lastErr = "";
-  if (uid != null) {
-    const boot = spawnSync("launchctl", ["bootstrap", `gui/${uid}`, plistPath], { encoding: "utf8" });
-    if (boot.status === 0) {
-      started = true;
-    } else {
-      lastErr = (boot.stderr || boot.stdout || "").trim();
-      const load = spawnSync("launchctl", ["load", "-w", plistPath], { encoding: "utf8" });
-      if (load.status === 0) started = true;
-      else lastErr = (load.stderr || load.stdout || lastErr).trim();
-    }
-  } else {
-    const load = spawnSync("launchctl", ["load", "-w", plistPath], { encoding: "utf8" });
-    if (load.status === 0) started = true;
-    else lastErr = (load.stderr || load.stdout || "").trim();
-  }
-
-  if (!started) {
-    console.error(`Failed to load LaunchAgent (${LAUNCH_LABEL}): ${lastErr || "launchctl returned non-zero"}`);
-    process.exit(1);
-  }
-
-  let healthVersion = "";
-  for (let i = 0; i < 10; i += 1) {
-    try {
-      const res = await fetch(`http://${flags.host}:${flags.port}/api/status`);
-      if (res.ok) {
-        const body = await res.json();
-        healthVersion = body.version || "";
-        break;
-      }
-    } catch { /* wait for startup */ }
-    await delay(200);
-  }
-
-  console.log(`Installed & started LaunchAgent: ${plistPath}`);
-  console.log(`Bridge URL: http://${flags.host}:${flags.port}${healthVersion ? ` (v${healthVersion} ready)` : ""}`);
-  console.log(`Logs:       ${logPath}`);
 }
 
-function cmdUninstallService() {
-  if (process.platform !== "darwin") {
-    console.error("uninstall-service is currently for macOS LaunchAgents only.");
+async function cmdUninstallService() {
+  try {
+    const { plistPath } = await uninstallLaunchAgent();
+    console.log(`Removed LaunchAgent: ${plistPath}`);
+  } catch (err) {
+    console.error(err?.message || err);
     process.exit(1);
   }
-  const plistPath = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCH_LABEL}.plist`);
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  if (uid != null) spawnSync("launchctl", ["bootout", `gui/${uid}`, plistPath], { encoding: "utf8" });
-  spawnSync("launchctl", ["unload", plistPath], { encoding: "utf8" });
-  if (fs.existsSync(plistPath)) fs.unlinkSync(plistPath);
-  console.log(`Removed LaunchAgent: ${plistPath}`);
 }
 
 async function cmdInstallPlugin() {
-  const srcDir = path.join(ROOT_DIR, "alma-plugin");
   const pluginsRoot = process.env.ALMA_PLUGINS_DIR || path.join(os.homedir(), ".config", "alma", "plugins");
-  const destDir = path.join(pluginsRoot, "alma-magpie-status");
+  const destDir = path.join(pluginsRoot, PLUGIN_ID);
+  const legacyDir = path.join(pluginsRoot, LEGACY_PLUGIN_ID);
+
   fs.mkdirSync(destDir, { recursive: true });
-  for (const name of PLUGIN_FILES) {
-    const src = name.endsWith(".swift") ? path.join(ROOT_DIR, "native", name) : path.join(srcDir, name);
-    const dst = path.join(destDir, name);
-    const tmp = path.join(destDir, `.${name}.tmp`);
-    fs.copyFileSync(src, tmp);
-    fs.renameSync(tmp, dst);
+  for (const rootFile of ["manifest.json", "package.json"]) {
+    copyFileAtomic(path.join(ROOT_DIR, rootFile), path.join(destDir, rootFile));
   }
+  for (const dir of ["alma-plugin", "native", "src", "bin"]) {
+    copyTree(path.join(ROOT_DIR, dir), path.join(destDir, dir));
+  }
+  try { fs.chmodSync(path.join(destDir, "bin", "alma-magpie.mjs"), 0o755); } catch { /* ignore */ }
+
+  if (fs.existsSync(legacyDir) && legacyDir !== destDir) {
+    fs.rmSync(legacyDir, { recursive: true, force: true });
+    console.log(`Removed legacy plugin directory: ${legacyDir}`);
+  }
+
   if (process.platform === "darwin") {
     try {
       const { buildMenuPicker } = await import("../alma-plugin/menu-picker.mjs");
@@ -393,7 +229,7 @@ async function cmdInstallPlugin() {
       console.warn(`Floating window prebuild skipped; opening the floating window will retry. ${error.message}`);
     }
   }
-  console.log(`Installed Alma StatusBar plugin to: ${destDir}`);
+  console.log(`Installed Alma Magpie Bridge plugin to: ${destDir}`);
   console.log("Refresh in Alma Settings > Plugins, or restart Alma to load the updated entry.");
 }
 
@@ -438,17 +274,16 @@ async function cmdDoctor(flags) {
   const checks = [];
   const push = (name, status, detail) => checks.push({ name, status, detail });
 
-  // 1. Node version
+  let systemNode = "";
+  try { systemNode = resolveNodeBinary(); } catch (err) { systemNode = `missing (${err.message})`; }
   const nodeMajor = Number(process.versions.node.split(".")[0]);
-  push("Node.js", nodeMajor >= 20 ? "ok" : "fail", `${process.version} (${process.execPath})`);
+  push("Node.js", nodeMajor >= 20 ? "ok" : "fail", `${process.version} (service node: ${systemNode})`);
 
-  // 2. Swift compiler
   if (process.platform === "darwin") {
     const swift = spawnSync("xcrun", ["--find", "swiftc"], { encoding: "utf8" });
     push("Xcode CLT (swiftc)", swift.status === 0 ? "ok" : "warn", swift.status === 0 ? swift.stdout.trim() : "missing (run `xcode-select --install`)");
   }
 
-  // 3. Routing mod
   const { modDir } = resolveModLocation(flags.modDir);
   const modMain = path.join(modDir, "main.js");
   const hasMod = fs.existsSync(modMain);
@@ -456,7 +291,6 @@ async function cmdDoctor(flags) {
   try { modVer = fs.readFileSync(path.join(modDir, "VERSION"), "utf8").trim(); } catch { /* optional */ }
   push("Herdr routing mod", hasMod ? "ok" : "fail", hasMod ? `${modDir}${modVer ? ` (${modVer})` : ""}` : `missing main.js in ${modDir}`);
 
-  // 4. Magpie CLI & Gateway
   const magpieBin = resolveMagpieBinary();
   const magpieExists = path.isAbsolute(magpieBin)
     ? fs.existsSync(magpieBin)
@@ -479,8 +313,9 @@ async function cmdDoctor(flags) {
     push("Magpie Gateway", modDemo || flags.demo ? "ok" : "warn", modDemo || flags.demo ? `demo mode (${gwBase} unreachable)` : `${gwBase} unreachable (${err.message})`);
   }
 
-  // 5. Bridge service & LaunchAgent
+  const agentInfo = process.platform === "darwin" ? getLaunchAgentInfo() : { installed: false, loaded: false };
   const bridgeUrl = `http://${flags.host}:${flags.port}`;
+  let bridgeMode = agentInfo.installed ? "standalone LaunchAgent" : "embedded in Alma / manual";
   try {
     const res = await fetch(`${bridgeUrl}/api/status`, { signal: AbortSignal.timeout(2000) });
     const data = await res.json();
@@ -488,43 +323,61 @@ async function cmdDoctor(flags) {
     push(
       "Bridge HTTP",
       res.ok && data.ok ? (matchVer ? "ok" : "warn") : "fail",
-      `${bridgeUrl} (version=${data.version || "unknown"}, expected=${pkgVersion}, bootId=${data.bootId ? data.bootId.slice(0, 8) : "none"})`
+      `${bridgeUrl} (${bridgeMode}, version=${data.version || "unknown"}, expected=${pkgVersion}, bootId=${data.bootId ? data.bootId.slice(0, 8) : "none"})`
     );
   } catch (err) {
-    push("Bridge HTTP", "warn", `${bridgeUrl} unreachable (${err.message})`);
+    push("Bridge HTTP", "warn", `${bridgeUrl} unreachable (${bridgeMode}; ${err.message})`);
   }
 
   if (process.platform === "darwin") {
-    const plistPath = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCH_LABEL}.plist`);
-    const plistOk = fs.existsSync(plistPath);
-    const ctl = spawnSync("launchctl", ["list", LAUNCH_LABEL], { encoding: "utf8" });
     push(
       "LaunchAgent",
-      plistOk && ctl.status === 0 ? "ok" : "warn",
-      plistOk ? (ctl.status === 0 ? `${LAUNCH_LABEL} loaded` : `${plistPath} exists but not loaded`) : `not installed (${plistPath})`
+      agentInfo.installed ? (agentInfo.loaded ? "ok" : "warn") : "ok",
+      agentInfo.installed
+        ? (agentInfo.loaded ? `${LAUNCH_LABEL} loaded (${agentInfo.scriptPath})` : `${agentInfo.plistPath} exists but not loaded`)
+        : "not installed (using embedded bridge while Alma runs)"
     );
   }
 
-  // 6. Alma Plugin & Alma CLI
   const pluginsRoot = process.env.ALMA_PLUGINS_DIR || path.join(os.homedir(), ".config", "alma", "plugins");
-  const pluginDir = path.join(pluginsRoot, "alma-magpie-status");
-  const missingFiles = PLUGIN_FILES.filter((f) => !fs.existsSync(path.join(pluginDir, f)));
+  const pluginDir = path.join(pluginsRoot, PLUGIN_ID);
+  const legacyDir = path.join(pluginsRoot, LEGACY_PLUGIN_ID);
+  const required = [
+    "manifest.json",
+    "package.json",
+    "alma-plugin/main.js",
+    "alma-plugin/open-preview.mjs",
+    "alma-plugin/menu-picker.mjs",
+    "alma-plugin/floating-panel.mjs",
+    "native/FloatingPanel.swift",
+    "native/MenuPicker.swift",
+    "src/server.mjs",
+  ];
+  const missingFiles = required.filter((f) => !fs.existsSync(path.join(pluginDir, f)));
   let installedVer = "";
-  try { installedVer = JSON.parse(fs.readFileSync(path.join(pluginDir, "manifest.json"), "utf8")).version || ""; } catch { /* missing */ }
-  const pluginOk = missingFiles.length === 0 && installedVer === pkgVersion;
+  let installedId = "";
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(pluginDir, "manifest.json"), "utf8"));
+    installedVer = m.version || "";
+    installedId = m.id || "";
+  } catch { /* missing */ }
+  const hasLegacy = fs.existsSync(legacyDir);
+  const pluginOk = missingFiles.length === 0 && installedId === PLUGIN_ID && installedVer === pkgVersion && !hasLegacy;
   push(
     "Alma Plugin",
     pluginOk ? "ok" : "warn",
-    missingFiles.length
-      ? `incomplete in ${pluginDir} (missing: ${missingFiles.join(", ")})`
-      : `${pluginDir} (installed=${installedVer}, repo=${pkgVersion})`
+    hasLegacy
+      ? `legacy plugin still present at ${legacyDir}; remove or reinstall`
+      : missingFiles.length
+        ? `incomplete in ${pluginDir} (missing: ${missingFiles.join(", ")})`
+        : `${pluginDir} (id=${installedId}, installed=${installedVer}, expected=${pkgVersion})`
   );
 
   if (process.platform === "darwin") {
     const menuCache = expectedMenuPickerBuilt();
     const panelCache = latestFloatingAppBuilt();
-    push("MenuPicker cache", menuCache.exists ? "ok" : "warn", menuCache.exists ? menuCache.bin : "not prebuilt (will compile on first menu click)");
-    push("FloatingPanel cache", panelCache.exists ? "ok" : "warn", panelCache.exists ? `${panelCache.bin} (${panelCache.count} build)` : "not prebuilt (will compile on first floating click)");
+    push("MenuPicker cache", menuCache.exists ? "ok" : "warn", menuCache.exists ? menuCache.bin : "not prebuilt (compiles on first click)");
+    push("FloatingPanel cache", panelCache.exists ? "ok" : "warn", panelCache.exists ? `${panelCache.bin} (${panelCache.count} build)` : "not prebuilt (compiles on first click)");
   }
 
   const almaBin = findAlmaBinary();
@@ -534,7 +387,7 @@ async function cmdDoctor(flags) {
   if (flags.json) {
     console.log(JSON.stringify({ ok: !hasFail, version: pkgVersion, checks }, null, 2));
   } else {
-    console.log(`alma-magpie doctor (repo v${pkgVersion})\n`);
+    console.log(`alma-magpie doctor (v${pkgVersion})\n`);
     const icons = { ok: "✔", warn: "⚠", fail: "✖" };
     for (const c of checks) {
       console.log(`  ${icons[c.status] || "•"} ${c.name.padEnd(22)} ${c.detail}`);
@@ -556,7 +409,7 @@ else if (cmd === "status") await cmdStatus(flags);
 else if (cmd === "doctor") await cmdDoctor(flags);
 else if (cmd === "sync-mod") await cmdSyncMod(flags);
 else if (cmd === "install-service") await cmdInstallService(flags);
-else if (cmd === "uninstall-service") cmdUninstallService();
+else if (cmd === "uninstall-service") await cmdUninstallService();
 else if (cmd === "install-plugin") await cmdInstallPlugin();
 else {
   console.error(`Unknown subcommand: ${cmd}`);

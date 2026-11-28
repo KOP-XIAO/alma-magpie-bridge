@@ -11,6 +11,8 @@ import {
   validateReadFilePath,
 } from "../src/host-guard.mjs";
 import { createBridgeServer } from "../src/server.mjs";
+import { resolveNodeBinary } from "../src/service-manager.mjs";
+import { syncRoutingMod } from "../src/mod-sync.mjs";
 import { createTestModDir } from "./fixture.mjs";
 
 test("rewriteModImports transforms real mods/routing/main.js host imports cleanly", (t) => {
@@ -184,4 +186,19 @@ test("bridge HTTP server serves mod assets, enforces CSRF token, and streams sha
   } finally {
     await bridge.close();
   }
+});
+
+test("resolveNodeBinary avoids Alma.app bundled runtimes and syncRoutingMod validates repo format", async () => {
+  const prev = process.env.ALMA_MAGPIE_NODE;
+  process.env.ALMA_MAGPIE_NODE = "/Applications/Alma.app/Contents/MacOS/Alma";
+  try {
+    const nodeBin = resolveNodeBinary();
+    assert.equal(nodeBin.includes("Alma.app/Contents/"), false);
+  } finally {
+    if (prev === undefined) delete process.env.ALMA_MAGPIE_NODE;
+    else process.env.ALMA_MAGPIE_NODE = prev;
+  }
+
+  await assert.rejects(() => syncRoutingMod({ repo: "https://evil.com/mod" }), /Invalid --repo/);
+  await assert.rejects(() => syncRoutingMod({ repo: "bad;cmd" }), /Invalid --repo/);
 });

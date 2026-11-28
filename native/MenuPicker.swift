@@ -4,10 +4,12 @@ private final class MenuPicker: NSObject {
     private(set) var selection: String?
     private let floatingOpen: Bool
     private let bridgeOffline: Bool
+    private let serviceEnabled: Bool
 
     init(arguments: [String]) {
         self.floatingOpen = arguments.contains("--floating-open")
         self.bridgeOffline = arguments.contains("--bridge-offline")
+        self.serviceEnabled = arguments.contains("--service-enabled")
     }
 
     @objc private func choose(_ sender: NSMenuItem) {
@@ -34,22 +36,25 @@ private final class MenuPicker: NSObject {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else {
             throw NSError(domain: "Magpie", code: 1, userInfo: [NSLocalizedDescriptionKey: "The Magpie menu needs a macOS desktop session."])
         }
-        let menu = NSMenu(title: "Magpie")
+        let menu = NSMenu(title: "Alma Magpie Bridge")
         menu.autoenablesItems = false
-        menu.minimumWidth = 200
+        menu.minimumWidth = 220
         menu.font = .menuFont(ofSize: 14)
 
         menu.addItem(makeItem(title: "Sidebar", symbol: "sidebar.right", value: "sidebar"))
         menu.addItem(makeItem(title: "Floating Window", symbol: "pip", value: "floating", checked: floatingOpen))
-        menu.addItem(.separator())
-
         if floatingOpen {
             menu.addItem(makeItem(title: "Close Floating Window", symbol: "xmark.circle", value: "close-floating"))
         }
         menu.addItem(makeItem(title: "Demo Window", symbol: "play.rectangle", value: "demo-floating"))
+        menu.addItem(.separator())
+
+        menu.addItem(makeItem(title: "Keep Running Without Alma", symbol: "bolt.horizontal.circle", value: "toggle-service", checked: serviceEnabled))
         if bridgeOffline {
             menu.addItem(makeItem(title: "Start Bridge Service", symbol: "arrow.clockwise.circle", value: "start-bridge"))
         }
+        menu.addItem(makeItem(title: "Check for Updates", symbol: "arrow.down.circle", value: "check-updates"))
+        menu.addItem(makeItem(title: "Sync herdr-magpie Mod", symbol: "arrow.triangle.2.circlepath", value: "sync-mod"))
         menu.addItem(makeItem(title: "View Bridge Logs", symbol: "doc.text", value: "open-logs"))
 
         // popUp interprets this point as the menu's upper corner in screen coordinates.

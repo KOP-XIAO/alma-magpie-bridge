@@ -1,0 +1,82 @@
+{
+  "id": "alma-magpie-bridge",
+  "name": "Alma Magpie Bridge",
+  "version": "0.4.0",
+  "description": "Render herdr-magpie inside Alma’s workspace Browser or a floating window with embedded or standalone LaunchAgent bridge support.",
+  "author": {
+    "name": "kopshawn"
+  },
+  "main": "alma-plugin/main.js",
+  "homepage": "https://github.com/KOP-XIAO/alma-magpie-bridge",
+  "repository": "https://github.com/KOP-XIAO/alma-magpie-bridge",
+  "license": "MIT",
+  "keywords": [
+    "alma",
+    "magpie",
+    "herdr",
+    "herdr-magpie",
+    "routing"
+  ],
+  "engines": {
+    "alma": "^0.1.0",
+    "node": ">=20.0.0"
+  },
+  "type": "ui",
+  "permissions": [
+    "network:fetch",
+    "shell:execute",
+    "notifications",
+    "settings:write"
+  ],
+  "activationEvents": [
+    "onStartup"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "almaMagpie.open",
+        "title": "Alma Magpie Bridge: Open Sidebar"
+      },
+      {
+        "id": "almaMagpie.pip",
+        "title": "Alma Magpie Bridge: Open Floating Window"
+      },
+      {
+        "id": "almaMagpie.menu",
+        "title": "Alma Magpie Bridge: Choose Window"
+      },
+      {
+        "id": "almaMagpie.checkUpdates",
+        "title": "Alma Magpie Bridge: Check for Updates"
+      },
+      {
+        "id": "almaMagpie.syncMod",
+        "title": "Alma Magpie Bridge: Sync herdr-magpie Mod"
+      },
+      {
+        "id": "almaMagpie.toggleBackgroundService",
+        "title": "Alma Magpie Bridge: Toggle Standalone Background Service"
+      }
+    ],
+    "configuration": {
+      "title": "Alma Magpie Bridge",
+      "properties": {
+        "almaMagpie.bridgeUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:3426",
+          "description": "Local URL of Alma Magpie Bridge"
+        },
+        "almaMagpie.notifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mirror proactive Magpie quota/error alerts into Alma notifications"
+        },
+        "almaMagpie.keepBridgeRunning": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run a standalone macOS LaunchAgent using system Node so Magpie remains accessible when Alma is closed (auto-restarted when updated)"
+        }
+      }
+    }
+  }
+}
