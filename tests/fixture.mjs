@@ -50,6 +50,7 @@ export function createTestModDir(t) {
   const iconsDir = path.join(dir, "icons");
   fs.mkdirSync(iconsDir, { recursive: true });
   fs.writeFileSync(path.join(dir, "main.js"), SYNTHETIC_MAIN_JS);
+  fs.writeFileSync(path.join(dir, "VERSION"), "0.6.1\n");
   fs.writeFileSync(path.join(dir, "demo.json"), JSON.stringify({ agents: [{ id: "codex" }], accounts: [] }));
   fs.writeFileSync(path.join(iconsDir, "magpie.svg"), '<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><circle cx="8" cy="8" r="6"/></svg>');
   // Minimal 1x1 PNG

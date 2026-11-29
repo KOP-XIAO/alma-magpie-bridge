@@ -314,6 +314,7 @@ test('default menu falls back to Alma native ui.showQuickPick when ActionPopover
     manageBridge: false,
     openPreview,
     isFloatingPanelRunning: async () => floatingOpen,
+    readModVersion: () => '0.6.1',
     pickActionWithPopover: async () => {
       throw new Error('clt unavailable');
     },
@@ -330,6 +331,10 @@ test('default menu falls back to Alma native ui.showQuickPick when ActionPopover
   assert.deepEqual(
     quickPickCalls[0].items.map(i => i.value),
     ['sidebar', 'floating', 'demo-floating', ...(process.platform === 'darwin' ? ['toggle-service'] : []), 'check-updates', 'sync-mod', 'open-logs']
+  );
+  assert.equal(
+    quickPickCalls[0].items.find(i => i.value === 'sync-mod')?.description,
+    'v0.6.1 · dorokuma/herdr-magpie'
   );
   assert.deepEqual(openPreview.mock.calls[0].arguments[1], { pip: true });
 
@@ -378,6 +383,7 @@ test('default menu uses ActionPopover items and dispatches selection', async t =
     almaApiUrl: 'http://127.0.0.1:23999/',
     openPreview,
     isFloatingPanelRunning: async () => floatingOpen,
+    readModVersion: () => '0.6.1',
     pickActionWithPopover: async (opts) => {
       popoverCalls.push(opts);
       return nextPopoverValue;
@@ -386,7 +392,7 @@ test('default menu uses ActionPopover items and dispatches selection', async t =
   t.after(() => plugin.dispose());
   await settle();
 
-  const built = buildPopoverItems({ floatingOpen: false, bridgeOffline: false, serviceEnabled: true, version: '0.6.0' });
+  const built = buildPopoverItems({ floatingOpen: false, bridgeOffline: false, serviceEnabled: true, version: '0.6.1', modVersion: '0.6.1' });
   assert.deepEqual(
     built.map(i => i.kind === 'separator' ? 'separator' : i.title),
     [
@@ -401,11 +407,15 @@ test('default menu uses ActionPopover items and dispatches selection', async t =
     ]
   );
   assert.equal(built.find(i => i.value === 'toggle-service')?.checked, true);
-  assert.equal(built.find(i => i.value === 'check-updates')?.subtitle, 'v0.6.0');
+  assert.equal(built.find(i => i.value === 'check-updates')?.subtitle, 'v0.6.1');
+  assert.equal(built.find(i => i.value === 'sync-mod')?.subtitle, 'v0.6.1');
+  const withoutModVer = buildPopoverItems({ version: '0.6.1', modVersion: '' });
+  assert.equal('subtitle' in withoutModVer.find(i => i.value === 'sync-mod'), false);
 
   const menu = commands.get('alma-magpie-bridge.almaMagpie.menu');
   await menu();
   assert.equal(popoverCalls[0].almaApiUrl, 'http://127.0.0.1:23999');
+  assert.equal(popoverCalls[0].items.find(i => i.value === 'sync-mod')?.subtitle, 'v0.6.1');
   assert.deepEqual(openPreview.mock.calls[0].arguments[1], { pip: true });
 
   floatingOpen = true;
@@ -540,7 +550,7 @@ test('package.json matches root manifest.json identity, version and plugin impor
   assert.equal(manifest.id, 'alma-magpie-bridge');
   assert.equal(manifest.name, 'Alma Magpie Bridge');
   assert.equal(manifest.main, 'alma-plugin/main.js');
-  assert.equal(manifest.version, '0.6.0');
+  assert.equal(manifest.version, '0.6.1');
   assert.equal(pkg.version, manifest.version);
   for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
     if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;

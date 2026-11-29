@@ -6,7 +6,7 @@
 import { execFile } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -65,7 +65,36 @@ function parseLocalBridgeTarget(rawUrl) {
   }
 }
 
-async function pickActionWithQuickPick(ui, { signal, floatingOpen = false, bridgeOffline = false, serviceEnabled = false } = {}) {
+function formatVersionTag(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  return /^v/i.test(trimmed) ? trimmed : `v${trimmed}`;
+}
+
+export function readModVersion(preferredModDir = "") {
+  const candidates = [];
+  if (preferredModDir) candidates.push(resolve(preferredModDir));
+  if (process.env.MAGPIE_MOD_DIR) candidates.push(resolve(process.env.MAGPIE_MOD_DIR));
+  if (process.env.HERDR_APP_HOME) candidates.push(join(resolve(process.env.HERDR_APP_HOME), "mods", "routing"));
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (xdg && isAbsolute(xdg)) candidates.push(join(xdg, "herdr-app", "mods", "routing"));
+  const home = homedir();
+  candidates.push(join(home, ".config", "herdr-app", "mods", "routing"));
+  candidates.push(join(home, ".config", "alma-magpie-bridge", "mods", "routing"));
+
+  for (const dir of candidates) {
+    try {
+      const ver = readFileSync(join(dir, "VERSION"), "utf8").trim();
+      if (ver) return ver;
+    } catch {
+      // try next candidate directory
+    }
+  }
+  return "";
+}
+
+async function pickActionWithQuickPick(ui, { signal, floatingOpen = false, bridgeOffline = false, serviceEnabled = false, modVersion = "" } = {}) {
+  const modTag = formatVersionTag(modVersion);
   if (signal?.aborted) return null;
   if (typeof ui?.showQuickPick !== "function") {
     throw new Error("Alma QuickPick API is unavailable.");
@@ -123,7 +152,7 @@ async function pickActionWithQuickPick(ui, { signal, floatingOpen = false, bridg
     },
     {
       label: "Sync herdr-magpie Mod",
-      description: "dorokuma/herdr-magpie",
+      description: modTag ? `${modTag} · dorokuma/herdr-magpie` : "dorokuma/herdr-magpie",
       detail: "Download or update upstream mods/routing from GitHub (preserves config.json)",
       value: "sync-mod",
     },
@@ -148,7 +177,10 @@ export function buildPopoverItems({
   bridgeOffline = false,
   serviceEnabled = false,
   version = readPluginVersion(),
+  modVersion = "",
 } = {}) {
+  const pluginTag = formatVersionTag(version);
+  const modTag = formatVersionTag(modVersion);
   const items = [
     {
       title: "Sidebar",
@@ -200,12 +232,13 @@ export function buildPopoverItems({
       title: "Check for Updates",
       value: "check-updates",
       symbol: "arrow.triangle.2.circlepath",
-      ...(version ? { subtitle: `v${version}` } : {}),
+      ...(pluginTag ? { subtitle: pluginTag } : {}),
     },
     {
       title: "Sync herdr-magpie Mod",
       value: "sync-mod",
       symbol: "puzzlepiece.extension",
+      ...(modTag ? { subtitle: modTag } : {}),
     },
     {
       title: "View Bridge Logs",
@@ -253,6 +286,7 @@ export async function activate(context, chooseWindow, services = {}) {
   const { pluginRoot } = resolveManifestLocation();
   const openImpl = services.openPreview ?? defaultOpenPreview;
   const checkFloatingRunning = services.isFloatingPanelRunning ?? defaultFloatingRunning;
+  const resolveModVersion = services.readModVersion ?? readModVersion;
   const runCmd = services.exec ?? ((bin, args, opts) => exec(bin, args, opts));
 
   const statusItem = ui.createStatusBarItem({
@@ -919,7 +953,8 @@ export async function activate(context, chooseWindow, services = {}) {
       if (process.platform === "darwin" && services.manageBridge !== false) {
         try { serviceEnabled = (await loadServiceManager()).getLaunchAgentInfo().installed; } catch { /* fallback */ }
       }
-      const picked = await pickAction({ signal: lifetime.signal, floatingOpen, bridgeOffline, serviceEnabled });
+      const modVersion = resolveModVersion(latestData?.modDir) || latestData?.modVersion || "";
+      const picked = await pickAction({ signal: lifetime.signal, floatingOpen, bridgeOffline, serviceEnabled, modVersion });
       if (disposed || !picked) return;
       if (picked === "sidebar") await open();
       else if (picked === "floating") await open({ pip: true });

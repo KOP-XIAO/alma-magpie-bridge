@@ -168,6 +168,10 @@ test("bridge HTTP server serves mod assets, enforces CSRF token, and streams sha
     const statusJson = await statusRes.json();
     assert.equal(statusJson.ok, true);
     assert.equal(statusJson.bootId, bridge.bootId);
+    assert.equal(typeof statusJson.modVersion, "string");
+    let expectedModVersion = "";
+    try { expectedModVersion = fs.readFileSync(path.join(modDir, "VERSION"), "utf8").trim(); } catch {}
+    assert.equal(statusJson.modVersion, expectedModVersion);
     assert.equal(statusJson.notifySeq, 2);
     assert.deepEqual(statusJson.shared["routing.status"], { active: 2, lowQuota: true });
 

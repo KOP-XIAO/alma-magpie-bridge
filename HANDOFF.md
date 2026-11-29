@@ -2,13 +2,13 @@
 
 ## 接手时先确认版本
 
-本文对应本地 0.6.0。根目录现直接包含 `manifest.json`（`id: "alma-magpie-bridge"`、`name: "Alma Magpie Bridge"`、`main: "alma-plugin/main.js"`），整仓即为自包含 Alma 插件；完整源码应包括 `manifest.json`、`native/ActionPopover.swift`、`native/FloatingPanel.swift`、`src/service-manager.mjs`、`src/mod-sync.mjs`、`alma-plugin/action-popover.mjs`、`alma-plugin/floating-panel.mjs`、`tests/plugin.test.mjs`、`scripts/ci-check.mjs` 和本文。跨设备只携带源码或在 Alma 中通过 GitHub URL 安装，另一台 Mac 使用自己的网关配置、Alma 登录和本地构建缓存。
+本文对应本地 0.6.1。根目录现直接包含 `manifest.json`（`id: "alma-magpie-bridge"`、`name: "Alma Magpie Bridge"`、`main: "alma-plugin/main.js"`），整仓即为自包含 Alma 插件；完整源码应包括 `manifest.json`、`native/ActionPopover.swift`、`native/FloatingPanel.swift`、`src/service-manager.mjs`、`src/mod-sync.mjs`、`alma-plugin/action-popover.mjs`、`alma-plugin/floating-panel.mjs`、`tests/plugin.test.mjs`、`scripts/ci-check.mjs` 和本文。跨设备只携带源码或在 Alma 中通过 GitHub URL 安装，另一台 Mac 使用自己的网关配置、Alma 登录和本地构建缓存。
 
 ## 在另一台 Mac 安装与双模式运行
 
 ### 方式一（推荐）：在 Alma 插件面板直接安装与更新
 
-1. 打开 **Alma → Settings → Plugins**，粘贴 `https://github.com/KOP-XIAO/alma-magpie-bridge` 安装。Alma 会将整个仓库安装到 `~/.config/alma/plugins/alma-magpie-bridge/` 并显示 **Alma Magpie Bridge 0.6.0**。
+1. 打开 **Alma → Settings → Plugins**，粘贴 `https://github.com/KOP-XIAO/alma-magpie-bridge` 安装。Alma 会将整个仓库安装到 `~/.config/alma/plugins/alma-magpie-bridge/` 并显示 **Alma Magpie Bridge 0.6.1**。
 2. 首次启动默认采用 **内置 Bridge 模式**（随插件激活自动监听 `127.0.0.1:3426`，退出/刷新自动释放端口），若无 routing mod 可直接在 Magpie 菜单点击 **Sync herdr-magpie Mod**。
 3. 如需在**关闭 Alma 时也保持 `127.0.0.1:3426` 与 `alma-magpie pip` 可访问**，可在 Magpie 菜单选中 **Keep Running Without Alma**（或开启设置项 `almaMagpie.keepBridgeRunning`）。插件会使用系统 Node（避开 `Alma.app` 内私有 runtime）把后台 LaunchAgent 指向插件目录自身的 `bin/alma-magpie.mjs`，并在后续通过 Alma 插件面板升级后自动平滑重启后台服务。
 4. 点击 Magpie 菜单中的 **Check for Updates** 或 **Alma → Settings → Plugins → Update** 即可完成面板、Bridge 服务端与原生浮窗的联动更新。
@@ -28,7 +28,7 @@ node bin/alma-magpie.mjs install-service
 node bin/alma-magpie.mjs doctor
 ```
 
-执行 `install-plugin` 会将整套插件安装至 `${ALMA_PLUGINS_DIR:-$HOME/.config/alma/plugins}/alma-magpie-bridge` 并自动移除旧目录 `alma-magpie-status`。在 Alma 的 **Settings → Plugins → Refresh** 刷新后，面板显示 **Alma Magpie Bridge 0.6.0**。
+执行 `install-plugin` 会将整套插件安装至 `${ALMA_PLUGINS_DIR:-$HOME/.config/alma/plugins}/alma-magpie-bridge` 并自动移除旧目录 `alma-magpie-status`。在 Alma 的 **Settings → Plugins → Refresh** 刷新后，面板显示 **Alma Magpie Bridge 0.6.1**。
 
 ## 界面及责任边界
 

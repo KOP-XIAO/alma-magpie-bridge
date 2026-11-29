@@ -78,6 +78,14 @@ function sendJson(res, status, data) {
   res.end(payload);
 }
 
+async function readModVersionFile(modDir) {
+  try {
+    return (await fs.promises.readFile(path.join(modDir, "VERSION"), "utf8")).trim();
+  } catch (_) {
+    return "";
+  }
+}
+
 function runSpawnedCommand(bin, args, timeoutMs, abortSignal) {
   return new Promise((resolve) => {
     const home = os.homedir();
@@ -222,10 +230,7 @@ export function createBridgeServer(options = {}) {
       if (req.method === "GET" && pathname === "/") {
         let html = await fs.promises.readFile(path.join(WEB_DIR, "index.html"), "utf8");
         const demoOverride = demo || reqUrl.searchParams.get("demo") === "1";
-        let modVersion = "";
-        try {
-          modVersion = (await fs.promises.readFile(path.join(modDir, "VERSION"), "utf8")).trim();
-        } catch (_) { /* optional */ }
+        const modVersion = await readModVersionFile(modDir);
         const boot = {
           token: sessionToken,
           bootId,
@@ -315,11 +320,13 @@ export function createBridgeServer(options = {}) {
           const st = await fs.promises.stat(path.join(modDir, "main.js"));
           modMtime = Math.round(st.mtimeMs);
         } catch (_) { /* ignore */ }
+        const modVersion = await readModVersionFile(modDir);
         sendJson(res, 200, {
           ok: true,
           bootId,
           version: BRIDGE_VERSION,
           modDir,
+          modVersion,
           appHome,
           demo,
           modMtime,
@@ -331,6 +338,7 @@ export function createBridgeServer(options = {}) {
       }
 
       if (req.method === "GET" && pathname === "/api/events") {
+        const modVersion = await readModVersionFile(modDir);
         res.writeHead(200, {
           ...SECURITY_HEADERS,
           "Content-Type": "text/event-stream; charset=utf-8",
@@ -345,6 +353,7 @@ export function createBridgeServer(options = {}) {
           lastNotify,
           notifySeq,
           modDir,
+          modVersion,
           demo,
         })}\n\n`);
         sseClients.add(res);
