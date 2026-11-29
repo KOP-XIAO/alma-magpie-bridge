@@ -143,6 +143,84 @@ async function pickActionWithQuickPick(ui, { signal, floatingOpen = false, bridg
   return typeof picked === "string" ? picked : (picked.value ?? null);
 }
 
+export function buildPopoverItems({
+  floatingOpen = false,
+  bridgeOffline = false,
+  serviceEnabled = false,
+  version = readPluginVersion(),
+} = {}) {
+  const items = [
+    {
+      title: "Sidebar",
+      value: "sidebar",
+      symbol: "sidebar.left",
+    },
+    ...(floatingOpen
+      ? [
+          {
+            title: "Focus Floating Window",
+            value: "floating",
+            symbol: "macwindow.on.rectangle",
+          },
+          {
+            title: "Close Floating Window",
+            value: "close-floating",
+            symbol: "xmark.circle",
+          },
+        ]
+      : [
+          {
+            title: "Floating Window",
+            value: "floating",
+            symbol: "macwindow.on.rectangle",
+          },
+        ]),
+    {
+      title: "Demo Window",
+      value: "demo-floating",
+      symbol: "sparkles",
+    },
+    { kind: "separator" },
+    {
+      title: "Keep Running Without Alma",
+      value: "toggle-service",
+      symbol: "bolt.shield",
+      checked: Boolean(serviceEnabled),
+    },
+  ];
+  if (bridgeOffline) {
+    items.push({
+      title: "Start Bridge Service",
+      value: "start-bridge",
+      symbol: "play.circle",
+    });
+  }
+  items.push(
+    {
+      title: "Check for Updates",
+      value: "check-updates",
+      symbol: "arrow.triangle.2.circlepath",
+      ...(version ? { subtitle: `v${version}` } : {}),
+    },
+    {
+      title: "Sync herdr-magpie Mod",
+      value: "sync-mod",
+      symbol: "puzzlepiece.extension",
+    },
+    {
+      title: "View Bridge Logs",
+      value: "open-logs",
+      symbol: "doc.text",
+    },
+  );
+  return items;
+}
+
+async function defaultPickPopover(options) {
+  const { pickActionWithPopover } = await import(versionedUrl("./action-popover.mjs"));
+  return pickActionWithPopover(options);
+}
+
 async function defaultOpenPreview(url, options) {
   const { openPreview } = await import(versionedUrl("./open-preview.mjs"));
   return openPreview(url, options);
@@ -155,7 +233,23 @@ async function defaultFloatingRunning() {
 
 export async function activate(context, chooseWindow, services = {}) {
   const { ui, commands, settings, logger } = context;
-  const pickAction = chooseWindow ?? ((opts) => pickActionWithQuickPick(ui, opts));
+  const pickPopover = services.pickActionWithPopover ?? defaultPickPopover;
+  const pickAction = chooseWindow ?? (async (opts) => {
+    const canTryPopover = process.platform === "darwin" || typeof services.pickActionWithPopover === "function";
+    if (canTryPopover) {
+      try {
+        return await pickPopover({
+          signal: opts?.signal,
+          items: buildPopoverItems(opts),
+          almaApiUrl: getAlmaApiBase(),
+        });
+      } catch (err) {
+        if (opts?.signal?.aborted) return null;
+        logger?.warn?.(`Native popover unavailable; falling back to QuickPick: ${err?.message || err}`);
+      }
+    }
+    return pickActionWithQuickPick(ui, opts);
+  });
   const { pluginRoot } = resolveManifestLocation();
   const openImpl = services.openPreview ?? defaultOpenPreview;
   const checkFloatingRunning = services.isFloatingPanelRunning ?? defaultFloatingRunning;
@@ -710,6 +804,52 @@ export async function activate(context, chooseWindow, services = {}) {
         }).catch(() => null);
         const remote = remoteRes?.ok ? await remoteRes.json().catch(() => null) : null;
         if (remote?.version && compareSemver(current, remote.version) < 0) {
+          if (pluginMeta) {
+            const savedSettings =
+              pluginMeta.settings && typeof pluginMeta.settings === "object"
+                ? { ...pluginMeta.settings }
+                : {};
+            try {
+              if (!disposed) {
+                ui.showNotification(`Updating Alma Magpie Bridge to v${remote.version} (linking GitHub source)…`, { type: "info" });
+              }
+              // DELETE triggers deactivatePlugin() -> lifetime.abort(), so migration must use independent timeouts.
+              const delRes = await fetch(`${api}/api/plugins/${encodeURIComponent(context.id)}`, {
+                method: "DELETE",
+                signal: AbortSignal.timeout(60_000),
+              });
+              if (!delRes.ok) {
+                throw new Error(`DELETE failed (${delRes.status})`);
+              }
+              const installRes = await fetch(`${api}/api/plugins`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ sourcePath: REPO_URL }),
+                signal: AbortSignal.timeout(60_000),
+              });
+              if (!installRes.ok) {
+                throw new Error(`Reinstall from GitHub failed (${installRes.status})`);
+              }
+              if (Object.keys(savedSettings).length > 0) {
+                await fetch(`${api}/api/plugins/${encodeURIComponent(context.id)}/settings`, {
+                  method: "PUT",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(savedSettings),
+                  signal: AbortSignal.timeout(10_000),
+                }).catch((restoreErr) => {
+                  logger?.warn?.(`Settings restore after GitHub migration failed: ${restoreErr?.message || restoreErr}`);
+                });
+              }
+              try {
+                ui.showNotification(`Updated Alma Magpie Bridge to v${remote.version} (linked to GitHub for future one-click updates).`, { type: "info" });
+              } catch {
+                // Ignore if UI RPC was torn down during plugin replacement
+              }
+              return;
+            } catch (migrateErr) {
+              logger?.warn?.(`Self-healing GitHub migration failed: ${migrateErr?.message || migrateErr}`);
+            }
+          }
           if (!disposed) {
             ui.showWarning(`Alma Magpie Bridge v${remote.version} is available (currently v${current}). Reinstall from ${REPO_URL} in Settings → Plugins for in-app one-click updates.`);
           }

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { setImmediate as settle } from 'node:timers/promises';
-import { activate } from '../alma-plugin/main.js';
+import { activate, buildPopoverItems } from '../alma-plugin/main.js';
+import { resolveAlmaPopoverTheme } from '../alma-plugin/action-popover.mjs';
 import { createTestModDir } from './fixture.mjs';
 
 const sample = (lastNotify, routing = {}) => Response.json({
@@ -279,8 +280,9 @@ test('embedded bridge starts automatically when no external server exists and fr
   await assert.rejects(() => fetch(`http://127.0.0.1:${port}/api/status`));
 });
 
-test('default menu uses Alma native ui.showQuickPick with unified branding and full actions', async t => {
+test('default menu falls back to Alma native ui.showQuickPick when ActionPopover fails', async t => {
   const quickPickCalls = [];
+  const warnings = [];
   const openPreview = t.mock.fn(async () => undefined);
   let floatingOpen = false;
   let nextPick;
@@ -290,7 +292,7 @@ test('default menu uses Alma native ui.showQuickPick with unified branding and f
   const context = {
     id: 'alma-magpie-bridge',
     settings: { get: (_k, f) => f },
-    logger: { info() {}, warn() {} },
+    logger: { info() {}, warn(msg) { warnings.push(msg); } },
     commands: {
       register(id, cmd) {
         const key = `${context.id}.${id}`;
@@ -312,6 +314,9 @@ test('default menu uses Alma native ui.showQuickPick with unified branding and f
     manageBridge: false,
     openPreview,
     isFloatingPanelRunning: async () => floatingOpen,
+    pickActionWithPopover: async () => {
+      throw new Error('clt unavailable');
+    },
   });
   t.after(() => plugin.dispose());
   await settle();
@@ -319,6 +324,8 @@ test('default menu uses Alma native ui.showQuickPick with unified branding and f
   const menu = commands.get('alma-magpie-bridge.almaMagpie.menu');
   nextPick = { value: 'floating' };
   await menu();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /falling back to QuickPick/);
   assert.equal(quickPickCalls[0].opts.title, 'Alma Magpie Bridge');
   assert.deepEqual(
     quickPickCalls[0].items.map(i => i.value),
@@ -338,6 +345,194 @@ test('default menu uses Alma native ui.showQuickPick with unified branding and f
   assert.equal(openPreview.mock.callCount(), 2);
 });
 
+test('default menu uses ActionPopover items and dispatches selection', async t => {
+  const popoverCalls = [];
+  const openPreview = t.mock.fn(async () => undefined);
+  let floatingOpen = false;
+  let nextPopoverValue = 'floating';
+  const commands = new Map();
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async () => sample(null));
+  const context = {
+    id: 'alma-magpie-bridge',
+    settings: { get: (_k, f) => f },
+    logger: { info() {}, warn() {} },
+    commands: {
+      register(id, cmd) {
+        const key = `${context.id}.${id}`;
+        commands.set(key, cmd.handler);
+        return { dispose: () => commands.delete(key) };
+      },
+    },
+    ui: {
+      createStatusBarItem: (opts) => ({ ...opts, show() {}, dispose() {} }),
+      showNotification() {},
+      showWarning() {},
+      showQuickPick: async () => {
+        throw new Error('QuickPick should not run when ActionPopover succeeds');
+      },
+    },
+  };
+  const plugin = await activate(context, undefined, {
+    manageBridge: false,
+    almaApiUrl: 'http://127.0.0.1:23999/',
+    openPreview,
+    isFloatingPanelRunning: async () => floatingOpen,
+    pickActionWithPopover: async (opts) => {
+      popoverCalls.push(opts);
+      return nextPopoverValue;
+    },
+  });
+  t.after(() => plugin.dispose());
+  await settle();
+
+  const built = buildPopoverItems({ floatingOpen: false, bridgeOffline: false, serviceEnabled: true, version: '0.6.0' });
+  assert.deepEqual(
+    built.map(i => i.kind === 'separator' ? 'separator' : i.title),
+    [
+      'Sidebar',
+      'Floating Window',
+      'Demo Window',
+      'separator',
+      'Keep Running Without Alma',
+      'Check for Updates',
+      'Sync herdr-magpie Mod',
+      'View Bridge Logs',
+    ]
+  );
+  assert.equal(built.find(i => i.value === 'toggle-service')?.checked, true);
+  assert.equal(built.find(i => i.value === 'check-updates')?.subtitle, 'v0.6.0');
+
+  const menu = commands.get('alma-magpie-bridge.almaMagpie.menu');
+  await menu();
+  assert.equal(popoverCalls[0].almaApiUrl, 'http://127.0.0.1:23999');
+  assert.deepEqual(openPreview.mock.calls[0].arguments[1], { pip: true });
+
+  floatingOpen = true;
+  nextPopoverValue = 'close-floating';
+  await menu();
+  assert.equal(popoverCalls[1].items[1].title, 'Focus Floating Window');
+  assert.equal(popoverCalls[1].items[2].title, 'Close Floating Window');
+  assert.deepEqual(openPreview.mock.calls[1].arguments[1], { pip: true, action: 'close' });
+});
+
+test('resolveAlmaPopoverTheme extracts Alma settings and plugin-themes overrides', async t => {
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = String(url);
+    if (u.endsWith('/api/settings')) {
+      return Response.json({ general: { theme: 'light' }, ui: { fontSize: 14 } });
+    }
+    if (u.endsWith('/api/plugin-themes')) {
+      return Response.json({
+        currentThemeId: 'custom-slate',
+        themes: [{
+          id: 'custom-slate',
+          colors: {
+            light: {
+              '--popover': '#f8fafc',
+              '--border': '#cbd5e1',
+              '--primary': '#336699',
+            },
+          },
+        }],
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+
+  const theme = await resolveAlmaPopoverTheme('http://127.0.0.1:23001/');
+  assert.deepEqual(theme, {
+    appearance: 'light',
+    fontSize: 14,
+    colors: {
+      background: '#f8fafc',
+      border: '#cbd5e1',
+      primary: '#336699',
+    },
+  });
+});
+
+test('check-updates self-heals missing installUrl via DELETE -> POST -> PUT using independent timeout', async t => {
+  const apiCalls = [];
+  const notifications = [];
+  const openPreview = t.mock.fn(async () => undefined);
+  let pluginRef;
+  t.mock.method(globalThis, 'setInterval', () => undefined);
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    const u = String(url);
+    const method = init.method || 'GET';
+    if (u.includes('/api/status')) return sample(null);
+    apiCalls.push({ url: u, method, body: init.body ? JSON.parse(init.body) : undefined, aborted: init.signal?.aborted });
+    if (u === 'http://127.0.0.1:23999/api/plugins/updates' && method === 'GET') {
+      return Response.json({ updates: [] });
+    }
+    if (u === 'http://127.0.0.1:23999/api/plugins/alma-magpie-bridge' && method === 'GET') {
+      return Response.json({ id: 'alma-magpie-bridge', installUrl: null, settings: { 'almaMagpie.keepBridgeRunning': true } });
+    }
+    if (u.endsWith('/manifest.json')) {
+      return Response.json({ id: 'alma-magpie-bridge', version: '99.0.0' });
+    }
+    if (u === 'http://127.0.0.1:23999/api/plugins/alma-magpie-bridge' && method === 'DELETE') {
+      // Simulate Alma deactivating this running plugin mid-update
+      await pluginRef.dispose();
+      assert.equal(init.signal?.aborted, false);
+      return Response.json({ ok: true });
+    }
+    if (u === 'http://127.0.0.1:23999/api/plugins' && method === 'POST') {
+      assert.equal(init.signal?.aborted, false);
+      return Response.json({ id: 'alma-magpie-bridge', version: '99.0.0' });
+    }
+    if (u === 'http://127.0.0.1:23999/api/plugins/alma-magpie-bridge/settings' && method === 'PUT') {
+      assert.equal(init.signal?.aborted, false);
+      return Response.json({ ok: true });
+    }
+    return new Response(null, { status: 404 });
+  });
+
+  const commands = new Map();
+  const context = {
+    id: 'alma-magpie-bridge',
+    settings: { get: (_k, f) => f },
+    logger: { info() {}, warn() {} },
+    commands: {
+      register(id, cmd) {
+        const key = `${context.id}.${id}`;
+        commands.set(key, cmd.handler);
+        return { dispose: () => commands.delete(key) };
+      },
+    },
+    ui: {
+      createStatusBarItem: (opts) => ({ ...opts, show() {}, dispose() {} }),
+      showNotification(msg, opts) { notifications.push({ msg, opts }); },
+      showWarning() {},
+      showQuickPick: async () => null,
+    },
+  };
+  pluginRef = await activate(context, async () => 'check-updates', {
+    manageBridge: false,
+    almaApiUrl: 'http://127.0.0.1:23999',
+    openPreview,
+  });
+  t.after(() => pluginRef.dispose());
+  await settle();
+
+  await commands.get('alma-magpie-bridge.almaMagpie.menu')();
+  assert.deepEqual(
+    apiCalls.map(c => `${c.method} ${c.url}`),
+    [
+      'GET http://127.0.0.1:23999/api/plugins/updates',
+      'GET http://127.0.0.1:23999/api/plugins/alma-magpie-bridge',
+      'GET https://raw.githubusercontent.com/KOP-XIAO/alma-magpie-bridge/main/manifest.json',
+      'DELETE http://127.0.0.1:23999/api/plugins/alma-magpie-bridge',
+      'POST http://127.0.0.1:23999/api/plugins',
+      'PUT http://127.0.0.1:23999/api/plugins/alma-magpie-bridge/settings',
+    ]
+  );
+  assert.deepEqual(apiCalls[4].body, { sourcePath: 'https://github.com/KOP-XIAO/alma-magpie-bridge' });
+  assert.deepEqual(apiCalls[5].body, { 'almaMagpie.keepBridgeRunning': true });
+  assert.ok(notifications.some(n => n.msg.includes('linked to GitHub for future one-click updates')));
+});
+
 test('package.json matches root manifest.json identity, version and plugin import hygiene', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
@@ -345,6 +540,7 @@ test('package.json matches root manifest.json identity, version and plugin impor
   assert.equal(manifest.id, 'alma-magpie-bridge');
   assert.equal(manifest.name, 'Alma Magpie Bridge');
   assert.equal(manifest.main, 'alma-plugin/main.js');
+  assert.equal(manifest.version, '0.6.0');
   assert.equal(pkg.version, manifest.version);
   for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
     if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;

@@ -49,4 +49,7 @@ if (process.platform === "darwin") {
   runStep("Swift typecheck: FloatingPanel.swift", "xcrun", [
     "--sdk", "macosx", "swiftc", "-typecheck", path.join(ROOT, "native", "FloatingPanel.swift"),
   ]);
+  runStep("Swift typecheck: ActionPopover.swift", "xcrun", [
+    "--sdk", "macosx", "swiftc", "-typecheck", path.join(ROOT, "native", "ActionPopover.swift"),
+  ]);
 }

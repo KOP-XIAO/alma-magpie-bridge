@@ -37,7 +37,7 @@ Local **GPUI-to-DOM shim & loopback bridge** that renders unmodified [`herdr-mag
 Requires **Alma** and **Magpie** gateway running locally (or demo mode).
 
 - **Built-in embedded bridge**: needs zero extra setup once installed in Alma.
-- **Standalone background mode** *(optional, for access when Alma is closed)* and independent floating window require **Node.js >= 20** and Apple Command Line Tools (`xcrun --find swiftc`). The status bar menu uses Alma’s native QuickPick (`ui.showQuickPick`) directly with zero compilation needed; the floating window helper (`Magpie.app`) compiles automatically on first click if not prebuilt.
+- **Standalone background mode** *(optional, for access when Alma is closed)*, native **ActionPopover** menu, and independent floating window require **Node.js >= 20** and Apple Command Line Tools (`xcrun --find swiftc`). On macOS, clicking **● Magpie** opens a compact, theme-synced floating popover styled after Alma’s inline chat selectors (`native/ActionPopover.swift`), and automatically falls back to Alma’s QuickPick (`ui.showQuickPick`) on non-macOS systems or if compilation fails; both native helpers (`MagpiePopover` and `Magpie.app`) compile automatically on first use if not prebuilt.
 
 ### Recommended: Install & Update Directly Inside Alma
 
@@ -87,7 +87,7 @@ alma-magpie install-service
    # or run in foreground:
    alma-magpie start
    ```
-2. In Alma chat, click **● Magpie** in the status bar to open Alma’s native QuickPick menu, then choose **Open Sidebar** for the docked Browser or **Open Floating Window** for the always-on-top window. The same commands are available in a terminal:
+2. In Alma chat, click **● Magpie** in the status bar to open the compact Alma-styled popover anchored right above the button (with automatic QuickPick fallback), then choose **Sidebar** for the docked Browser or **Floating Window** for the always-on-top window. The same commands are available in a terminal:
    ```bash
    alma-magpie open
    alma-magpie pip

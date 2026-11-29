@@ -216,10 +216,13 @@ async function cmdInstallPlugin() {
 
   if (process.platform === "darwin") {
     try {
-      const { buildFloatingPanel } = await import("../alma-plugin/floating-panel.mjs");
-      await buildFloatingPanel();
+      const [{ buildFloatingPanel }, { buildActionPopover }] = await Promise.all([
+        import("../alma-plugin/floating-panel.mjs"),
+        import("../alma-plugin/action-popover.mjs"),
+      ]);
+      await Promise.all([buildFloatingPanel(), buildActionPopover()]);
     } catch (error) {
-      console.warn(`Floating window prebuild skipped; opening the floating window will retry. ${error.message}`);
+      console.warn(`Native macOS helper prebuild skipped; first click will retry or fall back. ${error.message}`);
     }
   }
   console.log(`Installed Alma Magpie Bridge plugin to: ${destDir}`);
@@ -329,7 +332,9 @@ async function cmdDoctor(flags) {
     "package.json",
     "alma-plugin/main.js",
     "alma-plugin/open-preview.mjs",
+    "alma-plugin/action-popover.mjs",
     "alma-plugin/floating-panel.mjs",
+    "native/ActionPopover.swift",
     "native/FloatingPanel.swift",
     "src/server.mjs",
   ];
@@ -356,6 +361,13 @@ async function cmdDoctor(flags) {
   if (process.platform === "darwin") {
     const panelCache = latestFloatingAppBuilt();
     push("FloatingPanel cache", panelCache.exists ? "ok" : "warn", panelCache.exists ? `${panelCache.bin} (${panelCache.count} build)` : "not prebuilt (compiles on first click)");
+    try {
+      const { expectedActionPopoverBuilt } = await import("../alma-plugin/action-popover.mjs");
+      const popoverCache = expectedActionPopoverBuilt();
+      push("ActionPopover cache", popoverCache.exists ? "ok" : "warn", popoverCache.exists ? popoverCache.bin : "not prebuilt (compiles on first click)");
+    } catch (error) {
+      push("ActionPopover cache", "warn", error.message);
+    }
   }
 
   const almaBin = findAlmaBinary();
