@@ -1,7 +1,7 @@
 {
   "id": "alma-magpie-bridge",
   "name": "Alma Magpie Bridge",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Render herdr-magpie inside Alma’s workspace Browser or a floating window with embedded or standalone LaunchAgent bridge support.",
   "author": {
     "name": "kopshawn"
@@ -79,6 +79,11 @@
           "type": "boolean",
           "default": false,
           "description": "Run a standalone macOS LaunchAgent using system Node so Magpie remains accessible when Alma is closed (auto-restarted when updated)"
+        },
+        "almaMagpie.compactStatusBar": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use a compact status bar label (● M) to preserve visibility in narrow chat panes"
         }
       }
     }

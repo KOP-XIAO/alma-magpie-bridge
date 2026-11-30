@@ -78,6 +78,16 @@ function formatVersionTag(raw) {
   return /^v/i.test(trimmed) ? trimmed : `v${trimmed}`;
 }
 
+export function formatStatusBarText(data, { compact = false } = {}) {
+  const label = compact ? "M" : "Magpie";
+  if (!data?.ok) return `○ ${label}`;
+  const rs = data.shared?.["routing.status"];
+  if (!rs || rs.offline) return `○ ${label}`;
+  if (rs.active > 0) return compact ? `◉ M·${rs.active}` : `◉ Magpie (${rs.active})`;
+  if (rs.recentErr || rs.lowQuota) return `⚠ ${label}`;
+  return `● ${label}`;
+}
+
 export function readModVersion(preferredModDir = "") {
   const candidates = [];
   if (preferredModDir) candidates.push(resolve(preferredModDir));
@@ -365,13 +375,14 @@ export async function activate(context, chooseWindow, services = {}) {
   const resolveModVersion = services.readModVersion ?? readModVersion;
   const runCmd = services.exec ?? ((bin, args, opts) => exec(bin, args, opts));
 
+  const isCompactStatusBar = () => Boolean(settings.get("almaMagpie.compactStatusBar", false));
   const statusItem = ui.createStatusBarItem({
     id: "alma-magpie-status",
-    alignment: "right",
-    priority: 90,
+    alignment: "left",
+    priority: 1000,
   });
   statusItem.command = `${context.id}.almaMagpie.menu`;
-  statusItem.text = "● Magpie";
+  statusItem.text = isCompactStatusBar() ? "● M" : "● Magpie";
   statusItem.tooltip = "Connecting to Alma Magpie Bridge…";
   statusItem.show();
 
@@ -626,14 +637,13 @@ export async function activate(context, chooseWindow, services = {}) {
     const updateSuffix = availableUpdate?.latestVersion
       ? ` · update ${formatVersionTag(availableUpdate.latestVersion)} available`
       : "";
+    statusItem.text = formatStatusBarText(data, { compact: isCompactStatusBar() });
     if (!data?.ok) {
-      statusItem.text = "○ Magpie";
       statusItem.tooltip = `Bridge offline (${getBridgeUrl()}) — click to choose a window${updateSuffix}`;
       return;
     }
     const rs = data.shared?.["routing.status"];
     if (!rs || rs.offline) {
-      statusItem.text = "○ Magpie";
       statusItem.tooltip = `Magpie gateway offline — click to choose a window${updateSuffix}`;
       return;
     }
@@ -641,10 +651,6 @@ export async function activate(context, chooseWindow, services = {}) {
     if (rs.active > 0) badges.push(`${rs.active} active`);
     if (rs.lowQuota) badges.push("low quota");
     if (rs.recentErr) badges.push("recent err");
-
-    if (rs.active > 0) statusItem.text = `◉ Magpie (${rs.active})`;
-    else if (rs.recentErr || rs.lowQuota) statusItem.text = "⚠ Magpie";
-    else statusItem.text = "● Magpie";
 
     const modeSuffix = embeddedBridge ? "embedded" : "background";
     statusItem.tooltip = badges.length
@@ -1158,6 +1164,10 @@ export async function activate(context, chooseWindow, services = {}) {
   const settingsDisp = typeof settings.onDidChange === "function"
     ? settings.onDidChange(({ key }) => {
       if (disposed || suppressSettingSync) return;
+      if (key === "almaMagpie.compactStatusBar") {
+        if (latestData !== null) renderStatus(latestData);
+        else statusItem.text = isCompactStatusBar() ? "● M" : "● Magpie";
+      }
       if (key === "almaMagpie.keepBridgeRunning" || key === "almaMagpie.bridgeUrl") {
         ensureBridgeRuntime().then(() => pollOnce()).catch(() => {});
       }

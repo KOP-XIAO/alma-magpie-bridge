@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { setImmediate as settle } from 'node:timers/promises';
-import { activate, buildPopoverItems } from '../alma-plugin/main.js';
+import { activate, buildPopoverItems, formatStatusBarText } from '../alma-plugin/main.js';
 import {
   clearActionPopoverCaches,
   getCachedAlmaPopoverTheme,
@@ -32,6 +32,7 @@ async function host(t, first, extraServices = {}) {
   const notifications = [];
   const commands = new Map();
   const settings = new Map();
+  const settingsListeners = new Set();
   const responses = Array.isArray(first) ? [...first] : [first];
   const fetch = t.mock.method(globalThis, 'fetch', async () => {
     assert.ok(responses.length, 'unexpected status request');
@@ -41,7 +42,14 @@ async function host(t, first, extraServices = {}) {
     id: 'alma-magpie-bridge',
     settings: {
       get: (key, fallback) => settings.get(key) ?? fallback,
-      update: async (key, val) => settings.set(key, val),
+      update: async (key, val) => {
+        settings.set(key, val);
+        for (const fn of settingsListeners) fn({ key });
+      },
+      onDidChange: (fn) => {
+        settingsListeners.add(fn);
+        return { dispose: () => settingsListeners.delete(fn) };
+      },
     },
     logger: { info() {}, warn() {} },
     commands: { execute, register(id, command) {
@@ -74,6 +82,7 @@ async function host(t, first, extraServices = {}) {
   const poll = response => { responses.push(response); return tick(); };
   return {
     plugin, buttons, commands, notifications, settings, tick, poll, responses,
+    updateSetting: (key, val) => context.settings.update(key, val),
     fetch, chooseWindow, showWarning, execute, openPreview, isFloatingPanelRunning, exec, syncRoutingMod,
   };
 }
@@ -137,8 +146,8 @@ test('overlapping scheduled polls share one request and a disposed plugin ignore
 
 test('the single Magpie button dispatches native and extended choices directly without prefix mismatch', async t => {
   const h = await host(t, sample(null));
-  assert.deepEqual(h.buttons.map(b => [b.text, b.visible, b.command]), [
-    ['● Magpie', true, 'alma-magpie-bridge.almaMagpie.menu'],
+  assert.deepEqual(h.buttons.map(b => [b.text, b.visible, b.command, b.alignment, b.priority]), [
+    ['● Magpie', true, 'alma-magpie-bridge.almaMagpie.menu', 'left', 1000],
   ]);
   for (const cmd of [
     'almaMagpie.open',
@@ -660,6 +669,42 @@ test('showActions does not stall when isFloatingPanelRunning hangs and tracks pi
   assert.equal(h.chooseWindow.mock.calls[1].arguments[0].floatingOpen, true);
 });
 
+test('status bar item stays left-aligned and supports compactStatusBar formatting and live toggling', async t => {
+  for (const [data, fullText, compactText] of [
+    [null, '○ Magpie', '○ M'],
+    [{ ok: false }, '○ Magpie', '○ M'],
+    [{ ok: true, shared: { 'routing.status': { offline: true } } }, '○ Magpie', '○ M'],
+    [{ ok: true, shared: { 'routing.status': { active: 2 } } }, '◉ Magpie (2)', '◉ M·2'],
+    [{ ok: true, shared: { 'routing.status': { active: 0, recentErr: true } } }, '⚠ Magpie', '⚠ M'],
+    [{ ok: true, shared: { 'routing.status': { active: 0, lowQuota: true } } }, '⚠ Magpie', '⚠ M'],
+    [{ ok: true, shared: { 'routing.status': { active: 0 } } }, '● Magpie', '● M'],
+  ]) {
+    assert.equal(formatStatusBarText(data, { compact: false }), fullText);
+    assert.equal(formatStatusBarText(data, { compact: true }), compactText);
+  }
+
+  let releaseFirst;
+  const firstPending = new Promise(resolve => { releaseFirst = resolve; });
+  const h = await host(t, firstPending);
+  assert.equal(h.buttons[0].alignment, 'left');
+  assert.equal(h.buttons[0].priority, 1000);
+  assert.equal(h.buttons[0].text, '● Magpie');
+
+  await h.updateSetting('almaMagpie.compactStatusBar', true);
+  assert.equal(h.buttons[0].text, '● M');
+  await h.updateSetting('almaMagpie.compactStatusBar', false);
+  assert.equal(h.buttons[0].text, '● Magpie');
+
+  releaseFirst(sample(null, { active: 3 }));
+  await settle();
+  assert.equal(h.buttons[0].text, '◉ Magpie (3)');
+
+  await h.updateSetting('almaMagpie.compactStatusBar', true);
+  assert.equal(h.buttons[0].text, '◉ M·3');
+  await h.updateSetting('almaMagpie.compactStatusBar', false);
+  assert.equal(h.buttons[0].text, '◉ Magpie (3)');
+});
+
 test('package.json matches root manifest.json identity, version and plugin import hygiene', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
@@ -667,7 +712,7 @@ test('package.json matches root manifest.json identity, version and plugin impor
   assert.equal(manifest.id, 'alma-magpie-bridge');
   assert.equal(manifest.name, 'Alma Magpie Bridge');
   assert.equal(manifest.main, 'alma-plugin/main.js');
-  assert.equal(manifest.version, '0.8.0');
+  assert.equal(manifest.version, '0.8.1');
   assert.equal(pkg.version, manifest.version);
   for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
     if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;
