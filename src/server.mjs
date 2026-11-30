@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   isLoopbackHostHeader,
   isLoopbackOrigin,
-  resolveMagpieProvidersPath,
+  resolveMagpieConfigPath,
   resolveModLocation,
   rewriteModImports,
   validateExecRequest,
@@ -86,15 +86,79 @@ async function readModVersionFile(modDir) {
   }
 }
 
+function buildExtraPath() {
+  const home = os.homedir();
+  return [
+    path.join(home, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    process.env.PATH || "/usr/bin:/bin",
+  ].join(":");
+}
+
+function resolveExecutableOnPath(bin, extraPath) {
+  const target = String(bin || "").trim();
+  if (!target) return "";
+  if (path.isAbsolute(target) || target.includes("/")) {
+    try {
+      fs.accessSync(target, fs.constants.X_OK);
+      return target;
+    } catch (_) {
+      return "";
+    }
+  }
+  for (const dir of String(extraPath || "").split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, target);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch (_) { /* continue */ }
+  }
+  return "";
+}
+
+function runDetachedCommand(bin, args) {
+  return new Promise((resolve) => {
+    const extraPath = buildExtraPath();
+    const resolvedBin = resolveExecutableOnPath(bin, extraPath);
+    if (!resolvedBin) {
+      resolve({ code: 127, stdout: "", stderr: `${bin} not found on PATH\n` });
+      return;
+    }
+    let child;
+    try {
+      child = spawn(resolvedBin, args, {
+        shell: false,
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, PATH: extraPath },
+      });
+    } catch (err) {
+      resolve({ code: err?.code === "ENOENT" ? 127 : 1, stdout: "", stderr: String(err?.message || err) });
+      return;
+    }
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    child.once("error", (err) => {
+      finish({ code: err?.code === "ENOENT" ? 127 : 1, stdout: "", stderr: String(err?.message || err) });
+    });
+    const timer = setTimeout(() => {
+      try { child.unref(); } catch (_) { /* ignore */ }
+      finish({ code: 0, stdout: "", stderr: "" });
+    }, 150);
+    timer.unref?.();
+  });
+}
+
 function runSpawnedCommand(bin, args, timeoutMs, abortSignal) {
   return new Promise((resolve) => {
-    const home = os.homedir();
-    const extraPath = [
-      path.join(home, ".local", "bin"),
-      "/opt/homebrew/bin",
-      "/usr/local/bin",
-      process.env.PATH || "/usr/bin:/bin",
-    ].join(":");
+    const extraPath = buildExtraPath();
 
     let child;
     try {
@@ -162,16 +226,26 @@ export function createBridgeServer(options = {}) {
   const appHome = resolved.appHome;
   const demo = Boolean(options.demo);
   const magpieBaseUrl = options.magpieBaseUrl ? String(options.magpieBaseUrl).replace(/\/$/, "") : "";
+  const statusProbe = options.statusProbe !== undefined ? Boolean(options.statusProbe) : !demo;
+  const probeIntervalMs = Math.max(200, Number(options.probeIntervalMs) || 5000);
+  const quotaProbeIntervalMs = Math.max(500, Number(options.quotaProbeIntervalMs) || 60000);
   const sessionToken = crypto.randomBytes(32).toString("hex");
   const bootId = crypto.randomUUID();
 
   const shared = new Map();
   const sseClients = new Set();
   const recentNotifies = [];
+  const serverAbort = new AbortController();
   let notifySeq = 0;
   let lastNotify = null;
   let watcher = null;
   let reloadTimer = null;
+  let probeTimer = null;
+  let probeInFlight = null;
+  let lastClientSharedAt = 0;
+  let lastProbeTarget = "";
+  let lastQuotaProbeAt = 0;
+  let cachedLowQuota = false;
 
   const broadcastEvent = (event, data) => {
     const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -182,6 +256,143 @@ export function createBridgeServer(options = {}) {
         sseClients.delete(client);
       }
     }
+  };
+
+  const normalizeProbeUrl = (raw) => {
+    try {
+      const u = new URL(String(raw || "").trim());
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      return u.origin;
+    } catch (_) {
+      return "";
+    }
+  };
+
+  const resolveProbeTargetUrl = async () => {
+    if (magpieBaseUrl) {
+      return normalizeProbeUrl(magpieBaseUrl) || "http://127.0.0.1:3425";
+    }
+    try {
+      const cfgRaw = await fs.promises.readFile(path.join(modDir, "config.json"), "utf8");
+      const cfg = JSON.parse(String(cfgRaw).replace(/^\uFEFF/, ""));
+      const fromCfg = normalizeProbeUrl(cfg?.baseUrl);
+      if (fromCfg) return fromCfg;
+    } catch (_) { /* optional config.json */ }
+
+    try {
+      const gwRaw = await fs.promises.readFile(resolveMagpieConfigPath("gateway.json"), "utf8");
+      const gw = JSON.parse(String(gwRaw).replace(/^\uFEFF/, ""));
+      if (gw && typeof gw === "object") {
+        const direct = normalizeProbeUrl(gw.url);
+        if (direct && isLoopbackOrigin(direct)) return direct;
+        const port = Number(gw.port);
+        if (Number.isInteger(port) && port > 0 && port <= 65535) {
+          let h = String(gw.addr || gw.host || "127.0.0.1").trim();
+          if (!h || h === "0.0.0.0" || h === "::" || h === "[::]") h = "127.0.0.1";
+          if (h.includes(":") && !h.startsWith("[")) h = `[${h}]`;
+          const candidate = `http://${h}:${port}`;
+          if (isLoopbackOrigin(candidate)) return candidate;
+        }
+      }
+    } catch (_) { /* optional gateway.json */ }
+
+    return "http://127.0.0.1:3425";
+  };
+
+  const hasLowQuotaInPayload = (payload) => {
+    const entries = Array.isArray(payload?.data) ? payload.data : [];
+    for (const q of entries) {
+      if (!q || typeof q !== "object") continue;
+      if (Array.isArray(q.windows)) {
+        for (const w of q.windows) {
+          if (!w || w.unlimited) continue;
+          const rem = w.remaining != null
+            ? Number(w.remaining)
+            : (w.used != null ? Math.max(0, 100 - Number(w.used)) : NaN);
+          if (Number.isFinite(rem) && rem <= 10) return true;
+        }
+      } else if (!q.unlimited && q.remaining != null) {
+        const rem = Number(q.remaining);
+        if (Number.isFinite(rem) && rem <= 10) return true;
+      }
+    }
+    return false;
+  };
+
+  const publishRoutingStatusIfChanged = (next) => {
+    const prev = shared.get("routing.status");
+    if (
+      prev &&
+      Boolean(prev.offline) === Boolean(next.offline) &&
+      Number(prev.active || 0) === Number(next.active || 0) &&
+      Boolean(prev.recentErr) === Boolean(next.recentErr) &&
+      Boolean(prev.lowQuota) === Boolean(next.lowQuota)
+    ) {
+      return;
+    }
+    shared.set("routing.status", next);
+    broadcastEvent("shared", { key: "routing.status", value: next });
+  };
+
+  const probeMagpieOnce = () => {
+    if (!statusProbe || serverAbort.signal.aborted) return Promise.resolve();
+    if (Date.now() - lastClientSharedAt < 15_000) return Promise.resolve();
+    if (probeInFlight) return probeInFlight;
+
+    probeInFlight = (async () => {
+      try {
+        const target = await resolveProbeTargetUrl();
+        if (target !== lastProbeTarget) {
+          lastProbeTarget = target;
+          lastQuotaProbeAt = 0;
+          cachedLowQuota = false;
+        }
+        let next = { offline: true, active: 0, recentErr: false, lowQuota: false };
+        try {
+          const traceRes = await fetch(`${target}/v1/magpie/trace?after=0`, {
+            signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
+          });
+          if (traceRes.ok) {
+            const d = await traceRes.json().catch(() => null);
+            if (d && d.object === "trace") {
+              const routes = Array.isArray(d.routes) ? d.routes : [];
+              const active = routes.filter((r) => r && !r.done).length;
+              const recentErr = routes
+                .filter((r) => r && r.done)
+                .slice(-3)
+                .some((r) => Number(r.status) >= 400);
+
+              const now = Date.now();
+              if (now - lastQuotaProbeAt >= quotaProbeIntervalMs) {
+                try {
+                  const qRes = await fetch(`${target}/v1/magpie/quotas?kept=1`, {
+                    signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
+                  });
+                  if (qRes.ok) {
+                    const qd = await qRes.json().catch(() => null);
+                    if (qd && Array.isArray(qd.data)) {
+                      cachedLowQuota = hasLowQuotaInPayload(qd);
+                      lastQuotaProbeAt = Date.now();
+                    }
+                  }
+                } catch (_) { /* keep prior cachedLowQuota */ }
+              }
+
+              next = { offline: false, active, recentErr, lowQuota: cachedLowQuota };
+            }
+          }
+        } catch (_) {
+          // Magpie gateway offline or unreachable
+        }
+        if (serverAbort.signal.aborted) return;
+        if (Date.now() - lastClientSharedAt < 15_000) return;
+        publishRoutingStatusIfChanged(next);
+      } finally {
+        probeInFlight = null;
+      }
+    })();
+
+    return probeInFlight;
   };
 
   try {
@@ -376,12 +587,10 @@ export function createBridgeServer(options = {}) {
         try {
           existing = await fs.promises.readFile(target, "utf8");
         } catch (err) {
-          if (isConfigJson && !demo && !body.demoOverride && !magpieBaseUrl) {
-            sendJson(res, 200, { exists: false, content: "" });
-            return;
-          }
           if (!(isConfigJson && (demo || body.demoOverride || magpieBaseUrl))) {
-            sendJson(res, 404, { error: err?.code || "ENOENT" });
+            const errCode = typeof err?.code === "string" && err.code ? err.code : "ENOENT";
+            const status = errCode === "ENOENT" || errCode === "ENOTDIR" ? 404 : (errCode === "EACCES" || errCode === "EPERM" ? 403 : 500);
+            sendJson(res, status, { error: err?.message || errCode, code: errCode });
             return;
           }
         }
@@ -405,13 +614,23 @@ export function createBridgeServer(options = {}) {
           sendJson(res, 403, { error: check.reason, code: 1, stdout: "", stderr: check.reason });
           return;
         }
-        if (check.kind === "read_providers") {
+        if (check.kind === "read_providers" || check.kind === "read_gateway") {
           try {
-            const raw = await fs.promises.readFile(resolveMagpieProvidersPath(), "utf8");
+            const raw = await fs.promises.readFile(resolveMagpieConfigPath(check.file), "utf8");
             sendJson(res, 200, { code: 0, stdout: raw, stderr: "" });
-          } catch (_) {
-            sendJson(res, 200, { code: 0, stdout: "", stderr: "" });
+          } catch (err) {
+            const errCode = typeof err?.code === "string" ? err.code : "";
+            if (errCode === "ENOENT" || errCode === "ENOTDIR") {
+              sendJson(res, 200, { code: 3, stdout: "", stderr: "" });
+            } else {
+              sendJson(res, 200, { code: 1, stdout: "", stderr: String(err?.message || err) });
+            }
           }
+          return;
+        }
+        if (check.kind === "spawn_detached") {
+          const result = await runDetachedCommand(check.bin, check.args);
+          sendJson(res, 200, result);
           return;
         }
         const abortController = new AbortController();
@@ -431,6 +650,9 @@ export function createBridgeServer(options = {}) {
         if (!key) {
           sendJson(res, 400, { error: "Missing key" });
           return;
+        }
+        if (key === "routing.status") {
+          lastClientSharedAt = Date.now();
         }
         shared.set(key, body.value ?? null);
         broadcastEvent("shared", { key, value: body.value ?? null });
@@ -476,11 +698,23 @@ export function createBridgeServer(options = {}) {
           resolve();
         });
       });
+      if (statusProbe && !probeTimer) {
+        probeMagpieOnce().catch(() => {});
+        probeTimer = setInterval(() => {
+          probeMagpieOnce().catch(() => {});
+        }, probeIntervalMs);
+        probeTimer.unref?.();
+      }
       const addr = server.address();
       return typeof addr === "object" && addr ? { host: addr.address, port: addr.port } : { host, port: requestedPort };
     },
     async close() {
+      serverAbort.abort();
       clearTimeout(reloadTimer);
+      if (probeTimer) {
+        clearInterval(probeTimer);
+        probeTimer = null;
+      }
       if (watcher) {
         try { watcher.close(); } catch (_) { /* ignore */ }
       }

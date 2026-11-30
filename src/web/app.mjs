@@ -122,7 +122,15 @@ async function main() {
   renderNow();
   connectHotReload();
 
+  const onVisibilityChange = () => scheduleRender();
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
   window.addEventListener("beforeunload", () => {
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
     for (const id of timers) clearInterval(id);
   });
 }

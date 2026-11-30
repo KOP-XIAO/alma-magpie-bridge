@@ -171,11 +171,92 @@ export function resolveMagpieBinary() {
   return "magpie";
 }
 
+const ALLOWED_MAGPIE_CONFIG_FILES = new Set(["providers.json", "gateway.json"]);
+
+function stripSafeKeywordPrefix(stmt) {
+  let s = stmt.trim();
+  for (;;) {
+    const m = /^(?:if|elif|then|else)\s+(.*)$/.exec(s);
+    if (!m) return s;
+    s = m[1].trim();
+  }
+}
+
+function isSafeBracketExpr(expr) {
+  const parts = expr.split(/\s*(?:&&|\|\|)\s*/);
+  for (const part of parts) {
+    if (!/^\[[^`;><|&\r\n]+\]$/.test(part.trim())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchMagpieConfigRead(script) {
+  const s = String(script || "").trim();
+  if (!s || /[\r\n\0`]|\$\(|\.\./.test(s) || /(?:^|\s)#/.test(s)) {
+    return null;
+  }
+  const refsProviders = s.includes("magpie/providers.json");
+  const refsGateway = s.includes("magpie/gateway.json");
+  if (refsProviders === refsGateway) {
+    return null;
+  }
+  const file = refsGateway ? "gateway.json" : "providers.json";
+  const allowedCatTargets = new Set([
+    '"$p"',
+    "$p",
+    `"$XDG_CONFIG_HOME/magpie/${file}"`,
+    `"$HOME/.config/magpie/${file}"`,
+    `~/.config/magpie/${file}`,
+  ]);
+  const allowedAssignments = new Set([
+    `p="$XDG_CONFIG_HOME/magpie/${file}"`,
+    `p="$HOME/.config/magpie/${file}"`,
+    'dir="$XDG_CONFIG_HOME/magpie"',
+    'dir="$HOME/.config/magpie"',
+    'root="$XDG_CONFIG_HOME"',
+    'root="$HOME/.config"',
+    'parent=""',
+    'parent="$HOME"',
+  ]);
+
+  let sawCat = false;
+  for (const rawClause of s.split(";")) {
+    const withoutTailTrue = rawClause.replace(/\s*\|\|\s*true\s*$/, "").trim();
+    if (!withoutTailTrue) continue;
+    const stmt = stripSafeKeywordPrefix(withoutTailTrue);
+    if (!stmt || stmt === "fi" || stmt === "true") continue;
+    if (stmt === "exit 1" || stmt === "exit 3") continue;
+    if (allowedAssignments.has(stmt)) continue;
+    if (isSafeBracketExpr(stmt)) continue;
+    const catMatch = /^cat\s+(\S+)(?:\s+2>\/dev\/null)?$/.exec(stmt);
+    if (catMatch && allowedCatTargets.has(catMatch[1])) {
+      sawCat = true;
+      continue;
+    }
+    return null;
+  }
+  if (!sawCat) return null;
+  return {
+    kind: file === "gateway.json" ? "read_gateway" : "read_providers",
+    file,
+  };
+}
+
+function isSafeDetachedMagpieTray(script) {
+  const s = String(script || "").trim();
+  const re = /^PATH="(?:\$HOME|\$PATH|[A-Za-z0-9_./:-])+"\s*;\s*command -v magpie\s+>\/dev\/null\s+2>&1\s*\|\|\s*\{\s*echo\s+"[^"\r\n`$\\]+"\s*>&2\s*;\s*exit\s+127\s*;?\s*\}\s*;\s*nohup\s+magpie\s+tray\s+<\/dev\/null\s+>\/dev\/null\s+2>&1\s*&$/;
+  return re.test(s);
+}
+
 /**
  * Validate and normalize an exec(cmd, args, opts) call coming from the mod.
  * Returns one of:
  *   - { kind: "spawn", bin, args }
- *   - { kind: "read_providers" }
+ *   - { kind: "spawn_detached", bin, args }
+ *   - { kind: "read_providers", file: "providers.json" }
+ *   - { kind: "read_gateway", file: "gateway.json" }
  *   - { kind: "blocked", reason }
  */
 export function validateExecRequest(cmd, args = []) {
@@ -239,8 +320,12 @@ export function validateExecRequest(cmd, args = []) {
 
   if (binary === "sh" && list[0] === "-c" && typeof list[1] === "string") {
     const script = list[1];
-    if (script.includes("magpie/providers.json") && /\bcat\b/.test(script) && !/\b(rm|mv|cp|tee|update)\b/.test(script)) {
-      return { kind: "read_providers" };
+    const cfgRead = matchMagpieConfigRead(script);
+    if (cfgRead) {
+      return cfgRead;
+    }
+    if (isSafeDetachedMagpieTray(script)) {
+      return { kind: "spawn_detached", bin: resolveMagpieBinary(), args: ["tray"] };
     }
     const magpieArgs = parseSafeMagpieShellCommand(script);
     if (magpieArgs) {
@@ -253,14 +338,25 @@ export function validateExecRequest(cmd, args = []) {
 }
 
 /**
+ * Resolve Magpie's config files (providers.json / gateway.json) following exact XDG_CONFIG_HOME semantics.
+ */
+export function resolveMagpieConfigPath(filename) {
+  const name = String(filename || "").trim();
+  if (!ALLOWED_MAGPIE_CONFIG_FILES.has(name)) {
+    throw new Error(`Disallowed Magpie config file: ${filename}`);
+  }
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (xdg && path.isAbsolute(xdg)) {
+    return path.join(xdg, "magpie", name);
+  }
+  return path.join(os.homedir(), ".config", "magpie", name);
+}
+
+/**
  * Resolve Magpie's providers.json following the exact XDG_CONFIG_HOME semantics used by magpie.
  */
 export function resolveMagpieProvidersPath() {
-  const xdg = process.env.XDG_CONFIG_HOME;
-  if (xdg && path.isAbsolute(xdg)) {
-    return path.join(xdg, "magpie", "providers.json");
-  }
-  return path.join(os.homedir(), ".config", "magpie", "providers.json");
+  return resolveMagpieConfigPath("providers.json");
 }
 
 export function isLoopbackHostHeader(hostHeader) {

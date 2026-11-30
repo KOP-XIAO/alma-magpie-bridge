@@ -8,6 +8,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -27,6 +28,17 @@ export function defaultPopoverCacheDir() {
 }
 
 const pendingBuilds = new Map();
+const resolvedBinCache = new Map();
+const themeCache = new Map();
+const pendingThemeFetches = new Map();
+const THEME_CACHE_TTL_MS = 60_000;
+const THEME_STALE_MS = 15_000;
+
+export function clearActionPopoverCaches() {
+  resolvedBinCache.clear();
+  themeCache.clear();
+  pendingThemeFetches.clear();
+}
 
 export function computePopoverDigest(sourcePath = SWIFT_SOURCE) {
   const source = readFileSync(sourcePath, "utf8");
@@ -70,8 +82,20 @@ export async function buildActionPopover(cacheDir = defaultPopoverCacheDir()) {
     throw new Error(`Missing Swift source: ${SWIFT_SOURCE}`);
   }
 
+  let sourceMtimeMs = 0;
+  try {
+    sourceMtimeMs = Math.round(statSync(SWIFT_SOURCE).mtimeMs);
+  } catch {
+    sourceMtimeMs = 0;
+  }
+  const cachedBin = resolvedBinCache.get(cacheDir);
+  if (cachedBin && cachedBin.mtimeMs === sourceMtimeMs && existsSync(cachedBin.bin)) {
+    return cachedBin.bin;
+  }
+
   const { digest, dir, bin, exists } = expectedActionPopoverBuilt(cacheDir, SWIFT_SOURCE);
   if (exists) {
+    resolvedBinCache.set(cacheDir, { mtimeMs: sourceMtimeMs, bin });
     return bin;
   }
 
@@ -93,6 +117,7 @@ export async function buildActionPopover(cacheDir = defaultPopoverCacheDir()) {
       chmodSync(tmpBin, 0o755);
       renameSync(tmpBin, bin);
       pruneOldPopoverBuilds(cacheDir, digest);
+      resolvedBinCache.set(cacheDir, { mtimeMs: sourceMtimeMs, bin });
       return bin;
     } catch (error) {
       try {
@@ -194,6 +219,46 @@ export async function resolveAlmaPopoverTheme(almaApiUrl = DEFAULT_ALMA_API_URL)
   return colors ? { appearance, fontSize, colors } : { appearance, fontSize };
 }
 
+function refreshCachedTheme(base, resolveFn = resolveAlmaPopoverTheme) {
+  const existing = pendingThemeFetches.get(base);
+  if (existing) return existing;
+  const job = (async () => {
+    const theme = await resolveFn(base);
+    themeCache.set(base, { theme, fetchedAt: Date.now() });
+    return theme;
+  })().finally(() => {
+    if (pendingThemeFetches.get(base) === job) {
+      pendingThemeFetches.delete(base);
+    }
+  });
+  pendingThemeFetches.set(base, job);
+  return job;
+}
+
+export async function getCachedAlmaPopoverTheme(
+  almaApiUrl = DEFAULT_ALMA_API_URL,
+  { forceRefresh = false, resolveFn = resolveAlmaPopoverTheme } = {}
+) {
+  const base = (almaApiUrl || DEFAULT_ALMA_API_URL).replace(/\/+$/, "");
+  if (!forceRefresh) {
+    const entry = themeCache.get(base);
+    if (entry) {
+      const age = Date.now() - entry.fetchedAt;
+      if (age < THEME_CACHE_TTL_MS) {
+        if (age >= THEME_STALE_MS && !pendingThemeFetches.has(base)) {
+          refreshCachedTheme(base, resolveFn).catch(() => {});
+        }
+        return entry.theme;
+      }
+    }
+  }
+  return refreshCachedTheme(base, resolveFn);
+}
+
+export async function warmAlmaPopoverTheme(almaApiUrl = DEFAULT_ALMA_API_URL) {
+  return getCachedAlmaPopoverTheme(almaApiUrl, { forceRefresh: true });
+}
+
 function runPopoverBinary(binPath, payload, { signal } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -277,7 +342,7 @@ export async function pickActionWithPopover({
   almaApiUrl = DEFAULT_ALMA_API_URL,
   fallback,
   buildFn = buildActionPopover,
-  themeFn = resolveAlmaPopoverTheme,
+  themeFn = getCachedAlmaPopoverTheme,
   spawnFn = runPopoverBinary,
 } = {}) {
   if (signal?.aborted) return null;

@@ -54,7 +54,7 @@ else
 fi
 
 if [ "$(uname -s)" = "Darwin" ]; then
-  "$BIN_DIR/alma-magpie" install-plugin
+  "$BIN_DIR/alma-magpie" install-plugin --github
 fi
 
 CLI_CMD="alma-magpie"

@@ -67,7 +67,22 @@ export function appHome() {
 }
 
 function hostWindow() {
-  return { platform: "macos" };
+  return {
+    platform: "macos",
+    visible: typeof document === "undefined" ? true : !document.hidden,
+  };
+}
+
+export function checking() {
+  return false;
+}
+
+export function layout() {
+  return {
+    type: "pane",
+    content: { mod: "routing" },
+    hidden: typeof document !== "undefined" && Boolean(document.hidden),
+  };
 }
 
 export { hostWindow as window };
@@ -103,7 +118,11 @@ async function apiPost(endpoint, payload, timeoutMs = 30000) {
       if (res.status === 403 && String(data.error || "").includes("session token")) {
         triggerTokenReload();
       }
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      if (typeof data.code === "string" && data.code) {
+        err.code = data.code;
+      }
+      throw err;
     }
     return data;
   } finally {

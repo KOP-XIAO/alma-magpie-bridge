@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   isLoopbackHostHeader,
   isLoopbackOrigin,
@@ -50,6 +52,21 @@ test("validateExecRequest allows expected curl/magpie calls and blocks injection
     'if [ -n "$XDG_CONFIG_HOME" ]; then cat "$XDG_CONFIG_HOME/magpie/providers.json" 2>/dev/null; else cat ~/.config/magpie/providers.json 2>/dev/null; fi || true',
   ]);
   assert.equal(providersSh.kind, "read_providers");
+  assert.equal(providersSh.file, "providers.json");
+
+  const gatewayPr5Sh = validateExecRequest("sh", [
+    "-c",
+    'if [ -n "$XDG_CONFIG_HOME" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then p="$XDG_CONFIG_HOME/magpie/gateway.json"; dir="$XDG_CONFIG_HOME/magpie"; root="$XDG_CONFIG_HOME"; parent=""; elif [ -n "$HOME" ] && [ "${HOME#/}" != "$HOME" ]; then p="$HOME/.config/magpie/gateway.json"; dir="$HOME/.config/magpie"; root="$HOME/.config"; parent="$HOME"; else exit 1; fi; if [ -e "$p" ] || [ -L "$p" ]; then cat "$p"; elif [ -d "$dir" ] && [ -x "$dir" ]; then exit 3; elif [ -d "$root" ] && [ -x "$root" ] && [ ! -e "$dir" ] && [ ! -L "$dir" ]; then exit 3; elif [ -n "$parent" ] && [ -d "$parent" ] && [ -x "$parent" ] && [ ! -e "$root" ] && [ ! -L "$root" ]; then exit 3; else exit 1; fi',
+  ]);
+  assert.equal(gatewayPr5Sh.kind, "read_gateway");
+  assert.equal(gatewayPr5Sh.file, "gateway.json");
+
+  const detachedTray = validateExecRequest("sh", [
+    "-c",
+    'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; command -v magpie >/dev/null 2>&1 || { echo "magpie not found on PATH" >&2; exit 127; }; nohup magpie tray </dev/null >/dev/null 2>&1 &',
+  ]);
+  assert.equal(detachedTray.kind, "spawn_detached");
+  assert.deepEqual(detachedTray.args, ["tray"]);
 
   const magpieCli = validateExecRequest("sh", [
     "-c",
@@ -60,6 +77,9 @@ test("validateExecRequest allows expected curl/magpie calls and blocks injection
 
   assert.equal(validateExecRequest("sh", ["-c", 'PATH="/usr/bin" magpie profiles; rm -rf /']).kind, "blocked");
   assert.equal(validateExecRequest("sh", ["-c", "cat /etc/passwd"]).kind, "blocked");
+  assert.equal(validateExecRequest("sh", ["-c", "cat /etc/passwd # magpie/gateway.json"]).kind, "blocked");
+  assert.equal(validateExecRequest("sh", ["-c", 'p="$XDG_CONFIG_HOME/magpie/gateway.json"; cat "$p"; id']).kind, "blocked");
+  assert.equal(validateExecRequest("sh", ["-c", 'PATH="$HOME/.local/bin:$PATH"; command -v magpie >/dev/null 2>&1 || { echo "magpie not found on PATH" >&2; exit 127; }; nohup magpie tray </dev/null >/dev/null 2>&1 & id']).kind, "blocked");
   assert.equal(validateExecRequest("curl", ["-o", "/tmp/evil", "https://example.com"]).kind, "blocked");
   assert.equal(validateExecRequest("curl", ["-o/tmp/evil", "https://example.com"]).kind, "blocked");
   assert.equal(validateExecRequest("curl", ["--output=/tmp/evil", "https://example.com"]).kind, "blocked");
@@ -205,4 +225,186 @@ test("resolveNodeBinary avoids Alma.app bundled runtimes and syncRoutingMod vali
 
   await assert.rejects(() => syncRoutingMod({ repo: "https://evil.com/mod" }), /Invalid --repo/);
   await assert.rejects(() => syncRoutingMod({ repo: "bad;cmd" }), /Invalid --repo/);
+});
+
+test("/api/readfile returns 404 ENOENT for missing config.json in live mode and overrides when demoOverride is set", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "alma-magpie-readfile-"));
+  const modDir = path.join(home, "mods", "routing");
+  fs.mkdirSync(modDir, { recursive: true });
+  fs.writeFileSync(path.join(modDir, "main.js"), 'import { View } from "gpui-kit"; import { appHome } from "herdr"; export default class Routing extends View {}');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const bridge = createBridgeServer({ port: 0, modDir, demo: false, statusProbe: false });
+  const addr = await bridge.listen();
+  const base = `http://${addr.host}:${addr.port}`;
+  try {
+    const missingRes = await fetch(`${base}/api/readfile`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Alma-Magpie-Token": bridge.sessionToken,
+      },
+      body: JSON.stringify({ path: path.join(modDir, "config.json") }),
+    });
+    assert.equal(missingRes.status, 404);
+    const missingBody = await missingRes.json();
+    assert.equal(missingBody.code, "ENOENT");
+
+    const demoRes = await fetch(`${base}/api/readfile`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Alma-Magpie-Token": bridge.sessionToken,
+      },
+      body: JSON.stringify({ path: path.join(modDir, "config.json"), demoOverride: true }),
+    });
+    assert.equal(demoRes.status, 200);
+    assert.equal(JSON.parse((await demoRes.json()).content).demo, true);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("/api/exec read_gateway distinguishes ok (0), missing (3), and unreadable (1)", async (t) => {
+  const modDir = createTestModDir(t);
+  const xdg = fs.mkdtempSync(path.join(os.tmpdir(), "alma-magpie-xdg-"));
+  const magpieDir = path.join(xdg, "magpie");
+  const gatewayPath = path.join(magpieDir, "gateway.json");
+  fs.mkdirSync(magpieDir, { recursive: true });
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = xdg;
+  t.after(() => {
+    try { fs.chmodSync(gatewayPath, 0o600); } catch { /* ignore */ }
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    fs.rmSync(xdg, { recursive: true, force: true });
+  });
+
+  const bridge = createBridgeServer({ port: 0, modDir, demo: true, statusProbe: false });
+  const addr = await bridge.listen();
+  const base = `http://${addr.host}:${addr.port}`;
+  const gatewayScript = 'if [ -n "$XDG_CONFIG_HOME" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then p="$XDG_CONFIG_HOME/magpie/gateway.json"; dir="$XDG_CONFIG_HOME/magpie"; root="$XDG_CONFIG_HOME"; parent=""; else exit 1; fi; if [ -e "$p" ] || [ -L "$p" ]; then cat "$p"; elif [ -d "$dir" ] && [ -x "$dir" ]; then exit 3; else exit 1; fi';
+  const callReadGateway = async () => {
+    const res = await fetch(`${base}/api/exec`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Alma-Magpie-Token": bridge.sessionToken,
+      },
+      body: JSON.stringify({ cmd: "sh", args: ["-c", gatewayScript] }),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+
+  try {
+    const missing = await callReadGateway();
+    assert.equal(missing.code, 3);
+    assert.equal(missing.stdout, "");
+
+    fs.writeFileSync(gatewayPath, JSON.stringify({ url: "http://127.0.0.1:4425" }));
+    const present = await callReadGateway();
+    assert.equal(present.code, 0);
+    assert.equal(JSON.parse(present.stdout).url, "http://127.0.0.1:4425");
+
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      fs.chmodSync(gatewayPath, 0o000);
+      const unreadable = await callReadGateway();
+      assert.equal(unreadable.code, 1);
+      fs.chmodSync(gatewayPath, 0o600);
+    }
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("bridge server probes Magpie trace & kept quotas autonomously and yields to browser updates", async (t) => {
+  const modDir = createTestModDir(t);
+  const quotaUrls = [];
+  const mockMagpie = http.createServer((req, res) => {
+    if (req.url?.startsWith("/v1/magpie/trace")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        object: "trace",
+        seq: 10,
+        routes: [
+          { id: "r1", done: true, status: 502 },
+          { id: "r2", done: false },
+          { id: "r3", done: false },
+        ],
+      }));
+      return;
+    }
+    if (req.url?.startsWith("/v1/magpie/quotas")) {
+      quotaUrls.push(req.url);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        object: "list",
+        data: [{ id: "codex-1", windows: [{ name: "5 hours", remaining: 5 }] }],
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockMagpie.listen(0, "127.0.0.1", resolve));
+  const mockAddr = mockMagpie.address();
+  const magpieBaseUrl = `http://127.0.0.1:${mockAddr.port}`;
+  let mockClosed = false;
+  t.after(async () => {
+    if (!mockClosed) {
+      await new Promise((resolve) => mockMagpie.close(() => resolve()));
+    }
+  });
+
+  const bridge = createBridgeServer({
+    port: 0,
+    modDir,
+    demo: false,
+    statusProbe: true,
+    magpieBaseUrl,
+    probeIntervalMs: 200,
+    quotaProbeIntervalMs: 500,
+  });
+  const addr = await bridge.listen();
+  const base = `http://${addr.host}:${addr.port}`;
+
+  const waitForStatus = async (pred) => {
+    for (let i = 0; i < 60; i += 1) {
+      const s = await (await fetch(`${base}/api/status`)).json();
+      const rs = s.shared?.["routing.status"];
+      if (rs && pred(rs)) return rs;
+      await delay(50);
+    }
+    assert.fail("Timed out waiting for routing.status transition");
+  };
+
+  try {
+    const liveStatus = await waitForStatus((rs) => rs.offline === false && rs.active === 2);
+    assert.deepEqual(liveStatus, { offline: false, active: 2, recentErr: true, lowQuota: true });
+    assert.ok(quotaUrls.some((u) => u === "/v1/magpie/quotas?kept=1"));
+
+    await new Promise((resolve) => mockMagpie.close(() => resolve()));
+    mockClosed = true;
+
+    const offlineStatus = await waitForStatus((rs) => rs.offline === true);
+    assert.deepEqual(offlineStatus, { offline: true, active: 0, recentErr: false, lowQuota: false });
+
+    const override = { offline: false, active: 9, recentErr: false, lowQuota: false };
+    const postRes = await fetch(`${base}/api/shared`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Alma-Magpie-Token": bridge.sessionToken,
+      },
+      body: JSON.stringify({ key: "routing.status", value: override }),
+    });
+    assert.equal(postRes.status, 200);
+    await delay(450);
+    const heldStatus = (await (await fetch(`${base}/api/status`)).json()).shared?.["routing.status"];
+    assert.deepEqual(heldStatus, override);
+  } finally {
+    await bridge.close();
+  }
 });

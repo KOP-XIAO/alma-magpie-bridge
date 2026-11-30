@@ -24,6 +24,7 @@ const SELF_BIN = fs.realpathSync(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.dirname(path.dirname(SELF_BIN));
 const PLUGIN_ID = "alma-magpie-bridge";
 const LEGACY_PLUGIN_ID = "alma-magpie-status";
+const REPO_URL = "https://github.com/KOP-XIAO/alma-magpie-bridge";
 
 function readPackageVersion() {
   try {
@@ -44,6 +45,7 @@ function parseFlags(argv) {
     dest: "",
     demo: false,
     json: false,
+    github: false,
   };
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -56,6 +58,7 @@ function parseFlags(argv) {
     else if (a === "--dest") flags.dest = argv[++i] || "";
     else if (a === "--demo") flags.demo = true;
     else if (a === "--json") flags.json = true;
+    else if (a === "--github") flags.github = true;
     else if (a === "--help" || a === "-h") flags.help = true;
     else positional.push(a);
   }
@@ -74,7 +77,7 @@ Usage:
   alma-magpie sync-mod [--repo dorokuma/herdr-magpie] [--ref main] [--dest PATH]
   alma-magpie install-service [--port 3426] [--mod-dir PATH] [--magpie-url URL] [--demo]
   alma-magpie uninstall-service
-  alma-magpie install-plugin
+  alma-magpie install-plugin [--github]
 `);
 }
 
@@ -195,7 +198,71 @@ async function cmdUninstallService() {
   }
 }
 
-async function cmdInstallPlugin() {
+async function installPluginViaGitHubApi() {
+  const api = (process.env.ALMA_API_URL || "http://127.0.0.1:23001").replace(/\/+$/, "");
+  const metaRes = await fetch(`${api}/api/plugins/${encodeURIComponent(PLUGIN_ID)}`, {
+    signal: AbortSignal.timeout(3000),
+  });
+  if (metaRes.ok) {
+    const meta = await metaRes.json().catch(() => null);
+    if (meta?.installUrl) {
+      const upRes = await fetch(`${api}/api/plugins/${encodeURIComponent(PLUGIN_ID)}/update`, {
+        method: "POST",
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!upRes.ok) throw new Error(`Alma update API returned HTTP ${upRes.status}`);
+      console.log(`Updated Alma Magpie Bridge via Alma GitHub updater (${meta.installUrl}).`);
+      return;
+    }
+    const savedSettings =
+      meta?.settings && typeof meta.settings === "object" ? { ...meta.settings } : {};
+    const delRes = await fetch(`${api}/api/plugins/${encodeURIComponent(PLUGIN_ID)}`, {
+      method: "DELETE",
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!delRes.ok) throw new Error(`Alma delete API returned HTTP ${delRes.status}`);
+    const postRes = await fetch(`${api}/api/plugins`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourcePath: REPO_URL }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!postRes.ok) throw new Error(`Alma install API returned HTTP ${postRes.status}`);
+    if (Object.keys(savedSettings).length > 0) {
+      await fetch(`${api}/api/plugins/${encodeURIComponent(PLUGIN_ID)}/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(savedSettings),
+        signal: AbortSignal.timeout(10_000),
+      }).catch(() => {});
+    }
+    console.log(`Linked Alma Magpie Bridge to GitHub (${REPO_URL}) for future one-click updates.`);
+    return;
+  }
+  if (metaRes.status === 404) {
+    const postRes = await fetch(`${api}/api/plugins`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourcePath: REPO_URL }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!postRes.ok) throw new Error(`Alma install API returned HTTP ${postRes.status}`);
+    console.log(`Installed Alma Magpie Bridge from GitHub (${REPO_URL}) via Alma.`);
+    return;
+  }
+  throw new Error(`Alma plugin query returned HTTP ${metaRes.status}`);
+}
+
+async function cmdInstallPlugin(flags = {}) {
+  if (flags.github) {
+    try {
+      await installPluginViaGitHubApi();
+      return;
+    } catch (err) {
+      console.warn(`Could not register plugin via running Alma API (${err?.message || err}); falling back to local copy.`);
+    }
+  }
+
   const pluginsRoot = process.env.ALMA_PLUGINS_DIR || path.join(os.homedir(), ".config", "alma", "plugins");
   const destDir = path.join(pluginsRoot, PLUGIN_ID);
   const legacyDir = path.join(pluginsRoot, LEGACY_PLUGIN_ID);
@@ -227,6 +294,7 @@ async function cmdInstallPlugin() {
   }
   console.log(`Installed Alma Magpie Bridge plugin to: ${destDir}`);
   console.log("Refresh in Alma Settings > Plugins, or restart Alma to load the updated entry.");
+  console.log(`Tip: install ${REPO_URL} in Settings > Plugins (or run \`alma-magpie install-plugin --github\` while Alma is running) to link in-app updates.`);
 }
 
 function findAlmaBinary() {
@@ -400,7 +468,7 @@ else if (cmd === "doctor") await cmdDoctor(flags);
 else if (cmd === "sync-mod") await cmdSyncMod(flags);
 else if (cmd === "install-service") await cmdInstallService(flags);
 else if (cmd === "uninstall-service") await cmdUninstallService();
-else if (cmd === "install-plugin") await cmdInstallPlugin();
+else if (cmd === "install-plugin") await cmdInstallPlugin(flags);
 else {
   console.error(`Unknown subcommand: ${cmd}`);
   printHelp();

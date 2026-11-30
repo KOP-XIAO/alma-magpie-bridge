@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import * as gpuiKit from "../src/web/gpui-kit.mjs";
 import { PathBuilder, View, div, h_flex, v_flex, image, mountView, paint_path, patchOne, svg } from "../src/web/gpui-kit.mjs";
+import * as gpuiBase from "../src/web/gpui-base.mjs";
 import { Scrollbar } from "../src/web/gpui-base.mjs";
 import * as herdrShim from "../src/web/herdr.mjs";
 import { createTestModDir } from "./fixture.mjs";
@@ -204,16 +206,79 @@ test("rerenders retain tooltip position and release a removed hover target", () 
   assert.equal(classes.has("visible"), false);
 });
 
-test("herdr.mjs exports window() without shadowing global __ALMA_MAGPIE_BOOT__", () => {
+test("herdr.mjs exports window(), checking(), and layout() matching document.hidden", () => {
   const prev = globalThis.__ALMA_MAGPIE_BOOT__;
+  const hadDoc = "document" in globalThis;
+  const prevDoc = globalThis.document;
   globalThis.__ALMA_MAGPIE_BOOT__ = { appHome: "/tmp/herdr-home", token: "tok123" };
   try {
     assert.equal(herdrShim.appHome(), "/tmp/herdr-home");
-    assert.deepEqual(herdrShim.window(), { platform: "macos" });
+    assert.deepEqual(herdrShim.window(), { platform: "macos", visible: true });
+    assert.equal(herdrShim.checking(), false);
+    assert.deepEqual(herdrShim.layout(), {
+      type: "pane",
+      content: { mod: "routing" },
+      hidden: false,
+    });
+
+    globalThis.document = { hidden: true };
+    assert.deepEqual(herdrShim.window(), { platform: "macos", visible: false });
+    assert.equal(herdrShim.layout().hidden, true);
+  } finally {
+    if (hadDoc) globalThis.document = prevDoc;
+    else delete globalThis.document;
+    if (prev === undefined) delete globalThis.__ALMA_MAGPIE_BOOT__;
+    else globalThis.__ALMA_MAGPIE_BOOT__ = prev;
+  }
+});
+
+test("herdr.mjs readTextFile preserves structured ENOENT error code on 404", async (t) => {
+  const prev = globalThis.__ALMA_MAGPIE_BOOT__;
+  globalThis.__ALMA_MAGPIE_BOOT__ = { appHome: "/tmp/herdr-home", token: "tok123" };
+  t.mock.method(globalThis, "fetch", async () => Response.json(
+    { error: "ENOENT: no such file or directory", code: "ENOENT" },
+    { status: 404 }
+  ));
+  try {
+    await assert.rejects(
+      () => herdrShim.readTextFile("/tmp/herdr-home/mods/routing/config.json"),
+      (err) => err instanceof Error && err.code === "ENOENT"
+    );
   } finally {
     if (prev === undefined) delete globalThis.__ALMA_MAGPIE_BOOT__;
     else globalThis.__ALMA_MAGPIE_BOOT__ = prev;
   }
+});
+
+test("shim modules export every symbol imported by herdr-magpie routing mod", (t) => {
+  const hostMap = {
+    "gpui-kit": gpuiKit,
+    "gpui-base": gpuiBase,
+    herdr: herdrShim,
+  };
+  const candidates = [
+    "/Users/kopshawn/Documents/Gemini/herdr-magpie/mods/routing/main.js",
+    path.join(createTestModDir(t), "main.js"),
+  ];
+  const checkedPaths = [];
+  for (const modPath of candidates) {
+    if (!fs.existsSync(modPath)) continue;
+    checkedPaths.push(modPath);
+    const src = fs.readFileSync(modPath, "utf8");
+    const re = /^\s*import\s+\{([^}]+)\}\s+from\s+["']([^"']+)["'];?/gm;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const modExports = hostMap[m[2]];
+      assert.ok(modExports, `Unexpected host module ${m[2]} in ${modPath}`);
+      for (const part of m[1].split(",")) {
+        const cleaned = part.trim();
+        if (!cleaned) continue;
+        const origName = cleaned.split(/\s+as\s+/)[0].trim();
+        assert.ok(origName in modExports, `${modPath} imports missing symbol "${origName}" from "${m[2]}"`);
+      }
+    }
+  }
+  assert.ok(checkedPaths.length > 0);
 });
 
 test("Scrollbar spacer is pointer-transparent and annotateSemanticRoles tags rows and quota titles", () => {

@@ -245,6 +245,7 @@ final class PopoverContentView: NSView {
 
   override var isFlipped: Bool { true }
   override var acceptsFirstResponder: Bool { true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
   init(
     payload: PopoverPayload,
@@ -525,6 +526,8 @@ final class PopoverController: NSObject, NSWindowDelegate {
   private let contentView: PopoverContentView
   private var localMonitor: Any?
   private var globalMonitor: Any?
+  private var workspaceObserver: NSObjectProtocol?
+  private let dismissGraceSeconds: TimeInterval = 0.22
   private var shownAt = Date()
   private var finished = false
   private var selectedValue: String?
@@ -553,7 +556,7 @@ final class PopoverController: NSObject, NSWindowDelegate {
 
     self.panel = PopoverPanel(
       contentRect: NSRect(x: originX, y: originY, width: w, height: h),
-      styleMask: [.borderless],
+      styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered,
       defer: false
     )
@@ -575,6 +578,8 @@ final class PopoverController: NSObject, NSWindowDelegate {
     cancelAction = { [weak self] in self?.finish(with: nil) }
 
     panel.delegate = self
+    panel.isFloatingPanel = true
+    panel.becomesKeyOnlyIfNeeded = false
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.hasShadow = true
@@ -588,8 +593,8 @@ final class PopoverController: NSObject, NSWindowDelegate {
 
   func run() -> String? {
     shownAt = Date()
-    NSApp.activate(ignoringOtherApps: true)
-    panel.makeKeyAndOrderFront(nil)
+    panel.orderFrontRegardless()
+    panel.makeKey()
     panel.makeFirstResponder(contentView)
 
     localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
@@ -607,10 +612,20 @@ final class PopoverController: NSObject, NSWindowDelegate {
     globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
       guard let self else { return }
       // Ignore residual synthetic clicks immediately on open
-      if Date().timeIntervalSince(self.shownAt) < 0.06 { return }
+      if Date().timeIntervalSince(self.shownAt) < self.dismissGraceSeconds { return }
       if !NSMouseInRect(NSEvent.mouseLocation, self.panel.frame, false) {
         self.finish(with: nil)
       }
+    }
+
+    workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      if Date().timeIntervalSince(self.shownAt) < self.dismissGraceSeconds { return }
+      self.finish(with: nil)
     }
 
     NSApp.run()
@@ -619,7 +634,7 @@ final class PopoverController: NSObject, NSWindowDelegate {
   }
 
   func windowDidResignKey(_ notification: Notification) {
-    if Date().timeIntervalSince(shownAt) < 0.06 { return }
+    if Date().timeIntervalSince(shownAt) < dismissGraceSeconds { return }
     finish(with: nil)
   }
 
@@ -654,6 +669,10 @@ final class PopoverController: NSObject, NSWindowDelegate {
     if let globalMonitor {
       NSEvent.removeMonitor(globalMonitor)
       self.globalMonitor = nil
+    }
+    if let workspaceObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+      self.workspaceObserver = nil
     }
   }
 }
