@@ -230,7 +230,13 @@ private final class PanelDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     private var edgeView: PanelEdge?
     private let pageSlot = NSView()
     private var bridgeURL: URL?
-    private var isPinned = true
+    private let pinnedDefaultsKey = "MagpieFloatingPanelPinned"
+    private lazy var isPinned: Bool = {
+        if UserDefaults.standard.object(forKey: pinnedDefaultsKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: pinnedDefaultsKey)
+    }()
     private let files = FileManager.default
     private let frameDefaultsKey = "MagpieFloatingPanelFrame"
 
@@ -363,6 +369,7 @@ private final class PanelDelegate: NSObject, NSApplicationDelegate, NSWindowDele
             edge.onTogglePin = { [weak self] in
                 guard let self else { return }
                 self.isPinned.toggle()
+                UserDefaults.standard.set(self.isPinned, forKey: self.pinnedDefaultsKey)
                 self.applyPinnedState()
             }
             edge.onResetFrame = { [weak self] in

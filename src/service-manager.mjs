@@ -36,23 +36,18 @@ function isAlmaRuntimePath(binPath) {
   }
 }
 
-function supportsNode20(binPath) {
+async function isAlmaRuntimePathAsync(binPath) {
+  const s = String(binPath || "");
+  if (!s) return true;
+  if (s.includes("Alma.app/Contents/")) return true;
   try {
-    fs.accessSync(binPath, fs.constants.X_OK);
-    if (isAlmaRuntimePath(binPath)) return false;
-    const probe = spawnSync(binPath, ["-p", "process.versions.node"], { encoding: "utf8", timeout: 3000 });
-    if (probe.status !== 0) return false;
-    const major = Number(String(probe.stdout || "").trim().split(".")[0]);
-    return Number.isFinite(major) && major >= 20;
+    return (await fs.promises.realpath(s)).includes("Alma.app/Contents/");
   } catch {
     return false;
   }
 }
 
-/**
- * Resolve a standalone Node.js (>= 20) executable outside Alma.app's bundled runtime.
- */
-export function resolveNodeBinary() {
+function collectBaseNodeCandidates() {
   const home = os.homedir();
   const candidates = [];
   if (process.env.ALMA_MAGPIE_NODE) candidates.push(process.env.ALMA_MAGPIE_NODE);
@@ -67,6 +62,39 @@ export function resolveNodeBinary() {
     path.join(home, ".local", "share", "fnm", "aliases", "default", "bin", "node"),
     path.join(home, ".nvm", "current", "bin", "node")
   );
+  return candidates;
+}
+
+function supportsNode20(binPath) {
+  try {
+    fs.accessSync(binPath, fs.constants.X_OK);
+    if (isAlmaRuntimePath(binPath)) return false;
+    const probe = spawnSync(binPath, ["-p", "process.versions.node"], { encoding: "utf8", timeout: 3000 });
+    if (probe.status !== 0) return false;
+    const major = Number(String(probe.stdout || "").trim().split(".")[0]);
+    return Number.isFinite(major) && major >= 20;
+  } catch {
+    return false;
+  }
+}
+
+async function supportsNode20Async(binPath) {
+  try {
+    await fs.promises.access(binPath, fs.constants.X_OK);
+    if (await isAlmaRuntimePathAsync(binPath)) return false;
+    const { stdout } = await execFileAsync(binPath, ["-p", "process.versions.node"], { encoding: "utf8", timeout: 3000 });
+    const major = Number(String(stdout || "").trim().split(".")[0]);
+    return Number.isFinite(major) && major >= 20;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve a standalone Node.js (>= 20) executable outside Alma.app's bundled runtime.
+ */
+export function resolveNodeBinary() {
+  const candidates = collectBaseNodeCandidates();
   const which = spawnSync("which", ["-a", "node"], { encoding: "utf8", timeout: 2000 });
   if (which.status === 0 && which.stdout) {
     for (const line of which.stdout.split(/\r?\n/)) {
@@ -78,6 +106,30 @@ export function resolveNodeBinary() {
     if (supportsNode20(bin)) return bin;
   }
   throw new Error("Could not find a system Node.js (>= 20) binary outside Alma.app. Set ALMA_MAGPIE_NODE or install Node via Homebrew.");
+}
+
+/**
+ * Asynchronously resolve a standalone Node.js (>= 20) executable outside Alma.app's bundled runtime.
+ */
+export async function resolveNodeBinaryAsync() {
+  const candidates = collectBaseNodeCandidates();
+  try {
+    const { stdout } = await execFileAsync("which", ["-a", "node"], { encoding: "utf8", timeout: 2000 });
+    for (const line of String(stdout || "").split(/\r?\n/)) {
+      const p = line.trim();
+      if (p) candidates.push(p);
+    }
+  } catch { /* ignore `which` lookup failure */ }
+  for (const bin of [...new Set(candidates.filter(Boolean))]) {
+    if (await supportsNode20Async(bin)) return bin;
+  }
+  throw new Error("Could not find a system Node.js (>= 20) binary outside Alma.app. Set ALMA_MAGPIE_NODE or install Node via Homebrew.");
+}
+
+function parseProgramArgsFromPlist(xml) {
+  const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(xml);
+  if (!block) return [];
+  return [...block[1].matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => xmlUnescape(m[1]));
 }
 
 export function getLaunchAgentPaths() {
@@ -93,17 +145,50 @@ export function getLaunchAgentInfo() {
   let programArgs = [];
   if (installed) {
     try {
-      const xml = fs.readFileSync(plistPath, "utf8");
-      const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(xml);
-      if (block) {
-        programArgs = [...block[1].matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => xmlUnescape(m[1]));
-      }
+      programArgs = parseProgramArgsFromPlist(fs.readFileSync(plistPath, "utf8"));
     } catch { /* ignore unreadable plist */ }
   }
   let loaded = false;
   if (process.platform === "darwin" && installed) {
     const ctl = spawnSync("launchctl", ["list", LAUNCH_LABEL], { encoding: "utf8", timeout: 2000 });
     loaded = ctl.status === 0;
+  }
+  return {
+    label: LAUNCH_LABEL,
+    plistPath,
+    logPath,
+    installed,
+    loaded,
+    programArgs,
+    scriptPath: programArgs[1] || "",
+  };
+}
+
+export async function getLaunchAgentInfoAsync() {
+  const { plistPath, logPath } = getLaunchAgentPaths();
+  let installed = false;
+  if (process.platform === "darwin") {
+    try {
+      await fs.promises.access(plistPath, fs.constants.F_OK);
+      installed = true;
+    } catch {
+      installed = false;
+    }
+  }
+  let programArgs = [];
+  if (installed) {
+    try {
+      programArgs = parseProgramArgsFromPlist(await fs.promises.readFile(plistPath, "utf8"));
+    } catch { /* ignore unreadable plist */ }
+  }
+  let loaded = false;
+  if (process.platform === "darwin" && installed) {
+    try {
+      await execFileAsync("launchctl", ["list", LAUNCH_LABEL], { encoding: "utf8", timeout: 2000 });
+      loaded = true;
+    } catch {
+      loaded = false;
+    }
   }
   return {
     label: LAUNCH_LABEL,
@@ -156,7 +241,7 @@ export async function installLaunchAgent({
     throw new Error(`Could not find mods/routing/main.js in: ${modDir}. Sync herdr-magpie first.`);
   }
 
-  const nodeBin = resolveNodeBinary();
+  const nodeBin = await resolveNodeBinaryAsync();
   const selfBin = fs.realpathSync(path.join(rootDir, "bin", "alma-magpie.mjs"));
   const { plistPath, logPath } = getLaunchAgentPaths();
   fs.mkdirSync(path.dirname(plistPath), { recursive: true });

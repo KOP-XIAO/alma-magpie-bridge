@@ -74,13 +74,7 @@ export async function openPreview(baseUrl, { pip = false, demo = false, action, 
       return;
     }
     let size;
-    try {
-      // Bound AX tree sniffing sharply so large Alma menus cannot stall opening the float.
-      if (dockVisible(await run(readToolbar, { timeout: 1200 }))) size = await measureDock(run, url.origin, cache);
-    } catch { /* The independent window also works when Alma isn't running. */ }
-    if (!size) {
-      try { size = await cache.get(); } catch { /* First launch on this Mac. */ }
-    }
+    try { size = await cache.get(); } catch { /* First launch on this Mac. */ }
     const panelOpts = {
       ...(validSize(size) ? size : {}),
       ...(action && action !== 'show' ? { action } : {}),
@@ -102,14 +96,14 @@ export async function openPreview(baseUrl, { pip = false, demo = false, action, 
 async function revealDock(run) {
   // IAB floats the tab if the sidebar is closed. Reveal the Browser control first.
   try {
-    const tree = await run(readToolbar);
+    const tree = await run(readToolbar, { timeout: 2500 });
     if (dockVisible(tree)) return true;
     const buttons = [...tree.matchAll(/^\s*(e\d+)\s+AXButton "(?:Browser|浏览器)"\s*$/gm)];
     if (buttons.length !== 1) return false;
-    await run(['cu', 'click', buttons[0][1], '--strategy=ax']);
+    await run(['cu', 'click', buttons[0][1], '--strategy=ax'], { timeout: 2500 });
     for (let attempt = 0; attempt < 4; attempt++) {
       if (attempt > 0) await delay(150);
-      if (dockVisible(await run(readToolbar))) return true;
+      if (dockVisible(await run(readToolbar, { timeout: 2500 }))) return true;
     }
   } catch { /* Navigation still works when the Accessibility helper is unavailable. */ }
   return false;

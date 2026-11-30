@@ -45,28 +45,37 @@ test('ambiguous or unavailable Browser controls leave Alma’s native fallback v
   }
 });
 
-test('the independent float uses the visible dock content dimensions without changing the active tab', async () => {
+test('the independent float reads cached dock dimensions without blocking on AX calls', async () => {
   const size = { width: 299, height: 746 };
-  const { run, calls } = fakeAlma(opened, JSON.stringify(size));
-  let cached, launched;
+  const { run, calls } = fakeAlma();
+  let launched;
   await openPreview(`${base}?pip=1`, { pip: true, demo: true }, run, {
-    cache: { put: async v => { cached = v; } },
+    cache: { get: async () => size, put: async () => assert.fail('Floating open should not write dock cache') },
     openPanel: async (url, frame) => { launched = { url, frame }; },
   });
-  assert.deepEqual(cached, size);
   assert.deepEqual(launched, { url: `${base}?demo=1`, frame: size });
-  assert.deepEqual(calls.map(a => a[1]), ['snap', 'eval']);
+  assert.equal(calls.length, 0);
 });
 
-test('Herdr or a closed sidebar uses the last measured size without navigating Alma', async () => {
-  for (const [stored, expected] of [[{width: 350, height: 720}, {width: 350, height: 720}], [null, {}]]) {
-    const { run, calls } = fakeAlma('');
+test('floating open handles missing cache and resetFrame without AX inspection', async () => {
+  for (const [stored, extra, expected] of [
+    [{ width: 350, height: 720 }, {}, { width: 350, height: 720 }],
+    [{ width: 350, height: 720 }, { resetFrame: true }, { width: 350, height: 720, resetFrame: true }],
+    [null, {}, {}],
+  ]) {
+    const { run, calls } = fakeAlma();
     let frame;
-    await openPreview(base, {pip:true}, run, {
-      cache: { get: async () => stored }, openPanel: async (_url, size) => { frame = size; },
+    await openPreview(base, { pip: true, ...extra }, run, {
+      cache: {
+        get: async () => {
+          if (!stored) throw new Error('ENOENT');
+          return stored;
+        },
+      },
+      openPanel: async (_url, opts) => { frame = opts; },
     });
     assert.deepEqual(frame, expected);
-    assert.deepEqual(calls.map(a => a[1]), ['snap']);
+    assert.equal(calls.length, 0);
   }
 });
 

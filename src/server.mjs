@@ -14,6 +14,7 @@ import {
   validateExecRequest,
   validateReadFilePath,
 } from "./host-guard.mjs";
+import { syncRoutingMod } from "./mod-sync.mjs";
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(SRC_DIR, "web");
@@ -229,6 +230,7 @@ export function createBridgeServer(options = {}) {
   const statusProbe = options.statusProbe !== undefined ? Boolean(options.statusProbe) : !demo;
   const probeIntervalMs = Math.max(200, Number(options.probeIntervalMs) || 5000);
   const quotaProbeIntervalMs = Math.max(500, Number(options.quotaProbeIntervalMs) || 60000);
+  const syncModImpl = options.syncRoutingMod ?? syncRoutingMod;
   const sessionToken = crypto.randomBytes(32).toString("hex");
   const bootId = crypto.randomUUID();
 
@@ -631,6 +633,28 @@ export function createBridgeServer(options = {}) {
         if (check.kind === "spawn_detached") {
           const result = await runDetachedCommand(check.bin, check.args);
           sendJson(res, 200, result);
+          return;
+        }
+        if (check.kind === "update_routing_mod") {
+          try {
+            const result = await syncModImpl({
+              repo: check.repo,
+              ref: `v${check.version}`,
+              dest: modDir,
+              requireChecksum: true,
+            });
+            sendJson(res, 200, {
+              code: 0,
+              stdout: `Updated herdr-magpie to v${result?.version || check.version}\n`,
+              stderr: "",
+            });
+          } catch (err) {
+            sendJson(res, 200, {
+              code: 1,
+              stdout: "",
+              stderr: `${err?.message || err}\n`,
+            });
+          }
           return;
         }
         const abortController = new AbortController();

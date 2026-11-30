@@ -172,12 +172,20 @@ async function pickActionWithQuickPick(ui, {
     },
   ];
   if (floatingOpen) {
-    items.push({
-      label: "Close Floating Window",
-      description: "Dismiss active Magpie panel",
-      detail: "Close the running independent floating window",
-      value: "close-floating",
-    });
+    items.push(
+      {
+        label: "Close Floating Window",
+        description: "Dismiss active Magpie panel",
+        detail: "Close the running independent floating window",
+        value: "close-floating",
+      },
+      {
+        label: "Reset Floating Window Position",
+        description: "Restore default screen position",
+        detail: "Reset the independent Magpie window back to the default right-edge frame",
+        value: "reset-floating",
+      }
+    );
   }
   items.push({
     label: "Open Demo Window",
@@ -260,6 +268,11 @@ export function buildPopoverItems({
             title: "Close Floating Window",
             value: "close-floating",
             symbol: "xmark.circle",
+          },
+          {
+            title: "Reset Floating Position",
+            value: "reset-floating",
+            symbol: "arrow.counterclockwise",
           },
         ]
       : [
@@ -476,7 +489,9 @@ export async function activate(context, chooseWindow, services = {}) {
     if (keepStandalone) {
       await stopEmbeddedBridge();
       const mgr = await loadServiceManager();
-      const info = mgr.getLaunchAgentInfo();
+      const info = typeof mgr.getLaunchAgentInfoAsync === "function"
+        ? await mgr.getLaunchAgentInfoAsync()
+        : mgr.getLaunchAgentInfo();
       const expectedCli = resolvedPluginCli();
       let actualCli = info.scriptPath;
       try { if (actualCli) actualCli = realpathSync(actualCli); } catch { /* keep raw */ }
@@ -522,7 +537,9 @@ export async function activate(context, chooseWindow, services = {}) {
       if (process.platform === "darwin" && !embeddedBridge) {
         try {
           const mgr = await loadServiceManager();
-          const info = mgr.getLaunchAgentInfo();
+          const info = typeof mgr.getLaunchAgentInfoAsync === "function"
+            ? await mgr.getLaunchAgentInfoAsync()
+            : mgr.getLaunchAgentInfo();
           const expectedCli = resolvedPluginCli();
           let actualCli = info.scriptPath;
           try { if (actualCli) actualCli = realpathSync(actualCli); } catch { /* keep raw */ }
@@ -808,7 +825,9 @@ export async function activate(context, chooseWindow, services = {}) {
     const target = parseLocalBridgeTarget(url) || { host: "127.0.0.1", port: 3426 };
     try {
       const mgr = await loadServiceManager();
-      const info = mgr.getLaunchAgentInfo();
+      const info = typeof mgr.getLaunchAgentInfoAsync === "function"
+        ? await mgr.getLaunchAgentInfoAsync()
+        : mgr.getLaunchAgentInfo();
       if (info.installed) {
         await mgr.uninstallLaunchAgent();
         await persistKeepBridgeSetting(false);
@@ -1055,6 +1074,9 @@ export async function activate(context, chooseWindow, services = {}) {
   const pipDisp = commands.register("almaMagpie.pip", {
     title: "Alma Magpie Bridge: Open Floating Window", handler: () => open({ pip: true }),
   });
+  const resetFrameDisp = commands.register("almaMagpie.resetFloatingFrame", {
+    title: "Alma Magpie Bridge: Reset Floating Window Position", handler: () => open({ pip: true, resetFrame: true }),
+  });
   const updateDisp = commands.register("almaMagpie.checkUpdates", {
     title: "Alma Magpie Bridge: Check for Updates", handler: () => checkForUpdates(),
   });
@@ -1114,6 +1136,7 @@ export async function activate(context, chooseWindow, services = {}) {
       if (picked === "sidebar") await open();
       else if (picked === "floating") await open({ pip: true });
       else if (picked === "close-floating") await open({ pip: true, action: "close" });
+      else if (picked === "reset-floating") await open({ pip: true, resetFrame: true });
       else if (picked === "demo-floating") await open({ pip: true, demo: true });
       else if (picked === "toggle-service") await toggleBackgroundService();
       else if (picked === "start-bridge") await startBridgeService();
@@ -1137,6 +1160,17 @@ export async function activate(context, chooseWindow, services = {}) {
       if (disposed || suppressSettingSync) return;
       if (key === "almaMagpie.keepBridgeRunning" || key === "almaMagpie.bridgeUrl") {
         ensureBridgeRuntime().then(() => pollOnce()).catch(() => {});
+      }
+      if (
+        process.platform === "darwin" &&
+        services.manageBridge !== false &&
+        services.prewarm !== false &&
+        !chooseWindow &&
+        !services.pickActionWithPopover
+      ) {
+        importVersioned("./action-popover.mjs")
+          .then((m) => m.warmAlmaPopoverTheme?.(getAlmaApiBase()))
+          .catch(() => {});
       }
     })
     : null;
@@ -1181,6 +1215,7 @@ export async function activate(context, chooseWindow, services = {}) {
       settingsDisp?.dispose?.();
       openDisp.dispose();
       pipDisp.dispose();
+      resetFrameDisp.dispose();
       updateDisp.dispose();
       syncDisp.dispose();
       toggleBgDisp.dispose();

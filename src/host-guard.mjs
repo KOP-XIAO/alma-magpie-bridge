@@ -250,6 +250,23 @@ function isSafeDetachedMagpieTray(script) {
   return re.test(s);
 }
 
+function matchModReleaseUpdateScript(script) {
+  const s = String(script || "");
+  if (!s.startsWith("set -eu\n")) return null;
+  const vm = /^V='(\d+\.\d+\.\d+)'$/m.exec(s);
+  if (!vm) return null;
+  const hasUrl = /^U="https:\/\/github\.com\/dorokuma\/herdr-magpie\/releases\/download\/v\$V\/herdr-magpie-\$V\.tar\.gz"$/m.test(s);
+  const hasTarFetch = s.includes('get 120 "$T/pkg.tgz" "$U"');
+  const hasShaFetch = s.includes('get 20 "$T/pkg.sha256" "$U.sha256"');
+  const hasChecksumGuard = s.includes("checksum mismatch");
+  if (!hasUrl || !hasTarFetch || !hasShaFetch || !hasChecksumGuard) return null;
+  return {
+    kind: "update_routing_mod",
+    repo: "dorokuma/herdr-magpie",
+    version: vm[1],
+  };
+}
+
 /**
  * Validate and normalize an exec(cmd, args, opts) call coming from the mod.
  * Returns one of:
@@ -257,6 +274,7 @@ function isSafeDetachedMagpieTray(script) {
  *   - { kind: "spawn_detached", bin, args }
  *   - { kind: "read_providers", file: "providers.json" }
  *   - { kind: "read_gateway", file: "gateway.json" }
+ *   - { kind: "update_routing_mod", repo, version }
  *   - { kind: "blocked", reason }
  */
 export function validateExecRequest(cmd, args = []) {
@@ -326,6 +344,10 @@ export function validateExecRequest(cmd, args = []) {
     }
     if (isSafeDetachedMagpieTray(script)) {
       return { kind: "spawn_detached", bin: resolveMagpieBinary(), args: ["tray"] };
+    }
+    const modUpdate = matchModReleaseUpdateScript(script);
+    if (modUpdate) {
+      return modUpdate;
     }
     const magpieArgs = parseSafeMagpieShellCommand(script);
     if (magpieArgs) {

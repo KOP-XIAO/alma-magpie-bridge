@@ -5,7 +5,7 @@ REPO_URL="${ALMA_MAGPIE_REPO_URL:-https://github.com/KOP-XIAO/alma-magpie-bridge
 INSTALL_DIR="${ALMA_MAGPIE_INSTALL_DIR:-$HOME/.local/share/alma-magpie-bridge}"
 BIN_DIR="${HOME}/.local/bin"
 HERDR_MOD_REPO="${HERDR_MAGPIE_REPO:-dorokuma/herdr-magpie}"
-HERDR_MOD_REF="${HERDR_MAGPIE_REF:-main}"
+HERDR_MOD_REF="${HERDR_MAGPIE_REF:-latest}"
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then

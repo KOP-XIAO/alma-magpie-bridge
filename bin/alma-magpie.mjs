@@ -13,9 +13,11 @@ import { syncRoutingMod } from "../src/mod-sync.mjs";
 import { createBridgeServer } from "../src/server.mjs";
 import {
   getLaunchAgentInfo,
+  getLaunchAgentInfoAsync,
   installLaunchAgent,
   LAUNCH_LABEL,
   resolveNodeBinary,
+  resolveNodeBinaryAsync,
   uninstallLaunchAgent,
 } from "../src/service-manager.mjs";
 import { openPreview } from "../alma-plugin/open-preview.mjs";
@@ -41,7 +43,7 @@ function parseFlags(argv) {
     modDir: "",
     magpieUrl: "",
     repo: "dorokuma/herdr-magpie",
-    ref: "main",
+    ref: "latest",
     dest: "",
     demo: false,
     json: false,
@@ -74,7 +76,7 @@ Usage:
   alma-magpie pip [--port 3426] [--demo]
   alma-magpie status [--port 3426]
   alma-magpie doctor [--port 3426] [--mod-dir PATH] [--json]
-  alma-magpie sync-mod [--repo dorokuma/herdr-magpie] [--ref main] [--dest PATH]
+  alma-magpie sync-mod [--repo dorokuma/herdr-magpie] [--ref latest] [--dest PATH]
   alma-magpie install-service [--port 3426] [--mod-dir PATH] [--magpie-url URL] [--demo]
   alma-magpie uninstall-service
   alma-magpie install-plugin [--github]
@@ -161,7 +163,7 @@ async function cmdSyncMod(flags) {
       ref: flags.ref,
       dest: flags.dest,
     });
-    console.log(`Synced herdr-magpie (${result.repo}@${result.ref}) -> ${result.destDir}`);
+    console.log(`Synced herdr-magpie (${result.repo}@${result.ref}${result.verified ? ", sha256 verified" : ""}) -> ${result.destDir}`);
   } catch (err) {
     console.error(err?.message || err);
     process.exit(1);
@@ -328,7 +330,7 @@ async function cmdDoctor(flags) {
   const push = (name, status, detail) => checks.push({ name, status, detail });
 
   let systemNode = "";
-  try { systemNode = resolveNodeBinary(); } catch (err) { systemNode = `missing (${err.message})`; }
+  try { systemNode = await resolveNodeBinaryAsync(); } catch (err) { systemNode = `missing (${err.message})`; }
   const nodeMajor = Number(process.versions.node.split(".")[0]);
   push("Node.js", nodeMajor >= 20 ? "ok" : "fail", `${process.version} (service node: ${systemNode})`);
 
@@ -366,7 +368,7 @@ async function cmdDoctor(flags) {
     push("Magpie Gateway", modDemo || flags.demo ? "ok" : "warn", modDemo || flags.demo ? `demo mode (${gwBase} unreachable)` : `${gwBase} unreachable (${err.message})`);
   }
 
-  const agentInfo = process.platform === "darwin" ? getLaunchAgentInfo() : { installed: false, loaded: false };
+  const agentInfo = process.platform === "darwin" ? await getLaunchAgentInfoAsync() : { installed: false, loaded: false };
   const bridgeUrl = `http://${flags.host}:${flags.port}`;
   let bridgeMode = agentInfo.installed ? "standalone LaunchAgent" : "embedded in Alma / manual";
   try {

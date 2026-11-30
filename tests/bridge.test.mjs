@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -13,8 +14,8 @@ import {
   validateReadFilePath,
 } from "../src/host-guard.mjs";
 import { createBridgeServer } from "../src/server.mjs";
-import { resolveNodeBinary } from "../src/service-manager.mjs";
-import { syncRoutingMod } from "../src/mod-sync.mjs";
+import { getLaunchAgentInfoAsync, resolveNodeBinary, resolveNodeBinaryAsync } from "../src/service-manager.mjs";
+import { computeFileSha256, syncRoutingMod } from "../src/mod-sync.mjs";
 import { createTestModDir } from "./fixture.mjs";
 
 test("rewriteModImports transforms real mods/routing/main.js host imports cleanly", (t) => {
@@ -67,6 +68,31 @@ test("validateExecRequest allows expected curl/magpie calls and blocks injection
   ]);
   assert.equal(detachedTray.kind, "spawn_detached");
   assert.deepEqual(detachedTray.args, ["tray"]);
+
+  const sampleModUpdateScript = [
+    "set -eu",
+    "H='/tmp/herdr-home'",
+    "V='0.8.0'",
+    'U="https://github.com/dorokuma/herdr-magpie/releases/download/v$V/herdr-magpie-$V.tar.gz"',
+    'T=$(mktemp -d)',
+    'get 120 "$T/pkg.tgz" "$U"',
+    'get 20 "$T/pkg.sha256" "$U.sha256"',
+    '[ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || { echo "checksum mismatch" >&2; exit 1; }',
+  ].join("\n");
+  const modUpdate = validateExecRequest("sh", ["-c", sampleModUpdateScript]);
+  assert.deepEqual(modUpdate, {
+    kind: "update_routing_mod",
+    repo: "dorokuma/herdr-magpie",
+    version: "0.8.0",
+  });
+  assert.equal(
+    validateExecRequest("sh", ["-c", sampleModUpdateScript.replace("dorokuma/herdr-magpie", "evil/repo")]).kind,
+    "blocked"
+  );
+  assert.equal(
+    validateExecRequest("sh", ["-c", sampleModUpdateScript.replace("V='0.8.0'", "V='0.8.0;id'")]).kind,
+    "blocked"
+  );
 
   const magpieCli = validateExecRequest("sh", [
     "-c",
@@ -212,12 +238,17 @@ test("bridge HTTP server serves mod assets, enforces CSRF token, and streams sha
   }
 });
 
-test("resolveNodeBinary avoids Alma.app bundled runtimes and syncRoutingMod validates repo format", async () => {
+test("resolveNodeBinary and async helpers avoid Alma.app bundled runtimes and syncRoutingMod verifies release checksums", async (t) => {
   const prev = process.env.ALMA_MAGPIE_NODE;
   process.env.ALMA_MAGPIE_NODE = "/Applications/Alma.app/Contents/MacOS/Alma";
   try {
     const nodeBin = resolveNodeBinary();
+    const asyncNodeBin = await resolveNodeBinaryAsync();
     assert.equal(nodeBin.includes("Alma.app/Contents/"), false);
+    assert.equal(asyncNodeBin.includes("Alma.app/Contents/"), false);
+    const agentInfo = await getLaunchAgentInfoAsync();
+    assert.equal(typeof agentInfo.installed, "boolean");
+    assert.equal(typeof agentInfo.loaded, "boolean");
   } finally {
     if (prev === undefined) delete process.env.ALMA_MAGPIE_NODE;
     else process.env.ALMA_MAGPIE_NODE = prev;
@@ -225,6 +256,71 @@ test("resolveNodeBinary avoids Alma.app bundled runtimes and syncRoutingMod vali
 
   await assert.rejects(() => syncRoutingMod({ repo: "https://evil.com/mod" }), /Invalid --repo/);
   await assert.rejects(() => syncRoutingMod({ repo: "bad;cmd" }), /Invalid --repo/);
+
+  // Create a real release tarball + sha256 fixture and verify verified sync & mismatch rejection
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "alma-magpie-sync-fixture-"));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const srcRoot = path.join(work, "herdr-magpie-0.8.0");
+  const modSrc = path.join(srcRoot, "mods", "routing");
+  fs.mkdirSync(modSrc, { recursive: true });
+  fs.writeFileSync(path.join(modSrc, "main.js"), "// v0.8.0 routing mod\n");
+  fs.writeFileSync(path.join(modSrc, "VERSION"), "0.8.0\n");
+  fs.writeFileSync(path.join(modSrc, "config.json"), JSON.stringify({ baseUrl: "http://127.0.0.1:9999" }));
+
+  const releaseTgz = path.join(work, "herdr-magpie-0.8.0.tar.gz");
+  execFileSync("tar", ["-czf", releaseTgz, "-C", work, "herdr-magpie-0.8.0"]);
+  const goodSha = computeFileSha256(releaseTgz);
+  let servedSha = `${goodSha}  herdr-magpie-0.8.0.tar.gz\n`;
+
+  const mockExecFile = async (bin, args) => {
+    if (bin === "curl") {
+      if (args.includes("-w") && args.includes("%{url_effective}")) {
+        return { stdout: "https://github.com/dorokuma/herdr-magpie/releases/tag/v0.8.0", stderr: "" };
+      }
+      const outIdx = args.indexOf("-o");
+      const outFile = outIdx >= 0 ? args[outIdx + 1] : "";
+      const url = args.at(-1) || "";
+      if (url.endsWith("herdr-magpie-0.8.0.tar.gz.sha256")) {
+        fs.writeFileSync(outFile, servedSha);
+        return { stdout: "", stderr: "" };
+      }
+      if (url.endsWith("herdr-magpie-0.8.0.tar.gz")) {
+        fs.copyFileSync(releaseTgz, outFile);
+        return { stdout: "", stderr: "" };
+      }
+      throw new Error(`Unexpected curl URL: ${url}`);
+    }
+    if (bin === "tar") {
+      execFileSync("tar", args);
+      return { stdout: "", stderr: "" };
+    }
+    throw new Error(`Unexpected bin: ${bin}`);
+  };
+
+  const destDir = path.join(work, "dest", "mods", "routing");
+  fs.mkdirSync(destDir, { recursive: true });
+  fs.writeFileSync(path.join(destDir, "config.json"), JSON.stringify({ baseUrl: "http://127.0.0.1:3425" }));
+  fs.writeFileSync(path.join(destDir, "main.js"), "// old main\n");
+
+  const okRes = await syncRoutingMod({
+    ref: "latest",
+    dest: destDir,
+    requireChecksum: true,
+    execFileFn: mockExecFile,
+  });
+  assert.equal(okRes.verified, true);
+  assert.equal(okRes.version, "0.8.0");
+  assert.equal(okRes.ref, "v0.8.0");
+  assert.equal(fs.readFileSync(path.join(destDir, "main.js"), "utf8"), "// v0.8.0 routing mod\n");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(destDir, "config.json"), "utf8")).baseUrl, "http://127.0.0.1:3425");
+
+  servedSha = `${"0".repeat(64)}  herdr-magpie-0.8.0.tar.gz\n`;
+  fs.writeFileSync(path.join(destDir, "main.js"), "// untouched main\n");
+  await assert.rejects(
+    () => syncRoutingMod({ ref: "v0.8.0", dest: destDir, requireChecksum: false, execFileFn: mockExecFile }),
+    /Checksum mismatch/
+  );
+  assert.equal(fs.readFileSync(path.join(destDir, "main.js"), "utf8"), "// untouched main\n");
 });
 
 test("/api/readfile returns 404 ENOENT for missing config.json in live mode and overrides when demoOverride is set", async (t) => {
@@ -404,6 +500,72 @@ test("bridge server probes Magpie trace & kept quotas autonomously and yields to
     await delay(450);
     const heldStatus = (await (await fetch(`${base}/api/status`)).json()).shared?.["routing.status"];
     assert.deepEqual(heldStatus, override);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("/api/exec update_routing_mod delegates verified release update and reports exit status", async (t) => {
+  const modDir = createTestModDir(t);
+  const calls = [];
+  let shouldFail = false;
+  const bridge = createBridgeServer({
+    port: 0,
+    modDir,
+    demo: true,
+    statusProbe: false,
+    syncRoutingMod: async (opts) => {
+      calls.push(opts);
+      if (shouldFail) throw new Error("checksum mismatch");
+      return { repo: opts.repo, ref: opts.ref, destDir: opts.dest, version: "0.8.0", verified: true };
+    },
+  });
+  const addr = await bridge.listen();
+  const base = `http://${addr.host}:${addr.port}`;
+  const updateScript = [
+    "set -eu",
+    `H='${bridge.appHome}'`,
+    "V='0.8.0'",
+    'U="https://github.com/dorokuma/herdr-magpie/releases/download/v$V/herdr-magpie-$V.tar.gz"',
+    'T=$(mktemp -d)',
+    'get 120 "$T/pkg.tgz" "$U"',
+    'get 20 "$T/pkg.sha256" "$U.sha256"',
+    '[ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || { echo "checksum mismatch" >&2; exit 1; }',
+  ].join("\n");
+
+  try {
+    const okRes = await fetch(`${base}/api/exec`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Alma-Magpie-Token": bridge.sessionToken,
+      },
+      body: JSON.stringify({ cmd: "sh", args: ["-c", updateScript] }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    assert.equal(okBody.code, 0);
+    assert.match(okBody.stdout, /Updated herdr-magpie to v0\.8\.0/);
+    assert.deepEqual(calls[0], {
+      repo: "dorokuma/herdr-magpie",
+      ref: "v0.8.0",
+      dest: modDir,
+      requireChecksum: true,
+    });
+
+    shouldFail = true;
+    const failRes = await fetch(`${base}/api/exec`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Alma-Magpie-Token": bridge.sessionToken,
+      },
+      body: JSON.stringify({ cmd: "sh", args: ["-c", updateScript] }),
+    });
+    assert.equal(failRes.status, 200);
+    const failBody = await failRes.json();
+    assert.equal(failBody.code, 1);
+    assert.match(failBody.stderr, /checksum mismatch/);
   } finally {
     await bridge.close();
   }

@@ -32,7 +32,7 @@ const resolvedBinCache = new Map();
 const themeCache = new Map();
 const pendingThemeFetches = new Map();
 const THEME_CACHE_TTL_MS = 60_000;
-const THEME_STALE_MS = 15_000;
+const THEME_STALE_MS = 5_000;
 
 export function clearActionPopoverCaches() {
   resolvedBinCache.clear();

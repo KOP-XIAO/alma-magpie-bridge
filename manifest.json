@@ -1,7 +1,7 @@
 {
   "id": "alma-magpie-bridge",
   "name": "Alma Magpie Bridge",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Render herdr-magpie inside Alma’s workspace Browser or a floating window with embedded or standalone LaunchAgent bridge support.",
   "author": {
     "name": "kopshawn"
@@ -40,6 +40,10 @@
       {
         "id": "almaMagpie.pip",
         "title": "Alma Magpie Bridge: Open Floating Window"
+      },
+      {
+        "id": "almaMagpie.resetFloatingFrame",
+        "title": "Alma Magpie Bridge: Reset Floating Window Position"
       },
       {
         "id": "almaMagpie.menu",

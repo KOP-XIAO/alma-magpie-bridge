@@ -143,6 +143,7 @@ test('the single Magpie button dispatches native and extended choices directly w
   for (const cmd of [
     'almaMagpie.open',
     'almaMagpie.pip',
+    'almaMagpie.resetFloatingFrame',
     'almaMagpie.menu',
     'almaMagpie.checkUpdates',
     'almaMagpie.syncMod',
@@ -151,14 +152,14 @@ test('the single Magpie button dispatches native and extended choices directly w
     assert.ok(h.commands.has(`alma-magpie-bridge.${cmd}`));
   }
   const menu = h.commands.get(h.buttons[0].command);
-  for (const picked of ['sidebar', 'floating', 'close-floating', 'demo-floating', 'sync-mod', null, 'unrelated.command']) {
+  for (const picked of ['sidebar', 'floating', 'reset-floating', 'close-floating', 'demo-floating', 'sync-mod', null, 'unrelated.command']) {
     h.chooseWindow.mock.mockImplementationOnce(async () => picked);
     await menu();
   }
   assert.equal(h.execute.mock.callCount(), 0);
   assert.deepEqual(
     h.openPreview.mock.calls.map(c => c.arguments[1]),
-    [{}, { pip: true }, { pip: true, action: 'close' }, { pip: true, demo: true }]
+    [{}, { pip: true }, { pip: true, resetFrame: true }, { pip: true, action: 'close' }, { pip: true, demo: true }]
   );
   assert.equal(h.syncRoutingMod.mock.callCount(), 1);
   assert.equal(h.showWarning.mock.callCount(), 0);
@@ -428,7 +429,10 @@ test('default menu uses ActionPopover items and dispatches selection', async t =
   await menu();
   assert.equal(popoverCalls[1].items[1].title, 'Focus Floating Window');
   assert.equal(popoverCalls[1].items[2].title, 'Close Floating Window');
+  assert.equal(popoverCalls[1].items[3].title, 'Reset Floating Position');
   assert.deepEqual(openPreview.mock.calls[1].arguments[1], { pip: true, action: 'close' });
+  const closedMenu = buildPopoverItems({ floatingOpen: false, version: '0.8.0' });
+  assert.equal(closedMenu.some(i => i.value === 'reset-floating'), false);
 });
 
 test('resolveAlmaPopoverTheme extracts Alma settings and plugin-themes overrides', async t => {
@@ -663,7 +667,7 @@ test('package.json matches root manifest.json identity, version and plugin impor
   assert.equal(manifest.id, 'alma-magpie-bridge');
   assert.equal(manifest.name, 'Alma Magpie Bridge');
   assert.equal(manifest.main, 'alma-plugin/main.js');
-  assert.equal(manifest.version, '0.7.0');
+  assert.equal(manifest.version, '0.8.0');
   assert.equal(pkg.version, manifest.version);
   for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
     if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;
