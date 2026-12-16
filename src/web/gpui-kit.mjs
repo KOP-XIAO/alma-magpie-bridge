@@ -71,7 +71,7 @@ function makeHoverCollector() {
 function makeBuilder(kind, opts = {}) {
   const node = {
     __vnode: true,
-    kind, // "div" | "svg" | "image" | "paint_path"
+    kind, // "div" | "svg" | "image" | "paint_path" | "input"
     id: null,
     className: "",
     style: Object.assign({}, opts.baseStyle || {}),
@@ -80,6 +80,9 @@ function makeBuilder(kind, opts = {}) {
     tooltip: null,
     asset: opts.asset || null,
     pathData: opts.pathData || null,
+    inputState: opts.inputState || null,
+    scrollHandle: null,
+    focusHandle: null,
     events: Object.create(null),
     children: [],
   };
@@ -146,7 +149,21 @@ function makeBuilder(kind, opts = {}) {
     // Typography & Surface
     bg(c) { node.style.backgroundColor = String(c); return proxy; },
     text_color(c) { node.style.color = String(c); return proxy; },
-    text_size(n) { node.style.fontSize = px(typeof n === "number" ? Math.max(n, 11) : n); node.style.lineHeight = "1.28"; return proxy; },
+    text_size(n) { node.style.fontSize = px(n); node.style.lineHeight = "1.28"; return proxy; },
+    line_height(v) {
+      node.style.lineHeight = typeof v === "number" ? (v < 4 ? String(v) : px(v)) : String(v);
+      return proxy;
+    },
+    font_family(v) {
+      const f = String(v || "").trim();
+      if (f) {
+        node.style.fontFamily = (f.includes(" ") && !f.startsWith('"') && !f.startsWith("'"))
+          ? `"${f}", ui-monospace, "SF Mono", Menlo, monospace`
+          : f;
+      }
+      return proxy;
+    },
+    font_weight(v) { node.style.fontWeight = String(v); return proxy; },
     font_medium() { node.style.fontWeight = "500"; return proxy; },
     font_semibold() { node.style.fontWeight = "600"; return proxy; },
     font_bold() { node.style.fontWeight = "700"; return proxy; },
@@ -187,9 +204,22 @@ function makeBuilder(kind, opts = {}) {
     },
     border_color(c) { node.style.borderColor = String(c); return proxy; },
     rounded(r = 4) { node.style.borderRadius = px(r); return proxy; },
+    rounded_t(r = 4) {
+      const v = px(r);
+      node.style.borderTopLeftRadius = v;
+      node.style.borderTopRightRadius = v;
+      return proxy;
+    },
+    rounded_b(r = 4) {
+      const v = px(r);
+      node.style.borderBottomLeftRadius = v;
+      node.style.borderBottomRightRadius = v;
+      return proxy;
+    },
     rounded_full() { node.style.borderRadius = "9999px"; return proxy; },
     opacity(n) { node.style.opacity = String(n); return proxy; },
     overflow_hidden() { node.style.overflow = "hidden"; return proxy; },
+    overflow_x_hidden() { node.style.overflowX = "hidden"; return proxy; },
     overflow_y_scroll() {
       node.style.overflowY = "auto";
       node.style.overflowX = "hidden";
@@ -203,6 +233,9 @@ function makeBuilder(kind, opts = {}) {
       return proxy;
     },
     cursor_pointer() { node.style.cursor = "pointer"; return proxy; },
+    cursor_text() { node.style.cursor = "text"; return proxy; },
+    track_scroll(handle) { node.scrollHandle = handle || null; return proxy; },
+    track_focus(handle) { node.focusHandle = handle || null; return proxy; },
 
     // Composition & Conditionals
     child(c) {
@@ -257,6 +290,14 @@ function makeBuilder(kind, opts = {}) {
       node.style.animation = `gpui-spin ${Math.max(200, Number(period) || 900)}ms linear infinite`;
       return proxy;
     },
+    transition(prop, cfg = {}) {
+      const cssProp = prop === "bg" ? "background-color" : String(prop || "all");
+      const duration = Math.max(0, Number(cfg?.duration) || 150);
+      const easing = typeof cfg?.easing === "string" && cfg.easing.trim() ? cfg.easing.trim() : "ease";
+      const next = `${cssProp} ${duration}ms ${easing}`;
+      node.style.transition = node.style.transition ? `${node.style.transition}, ${next}` : next;
+      return proxy;
+    },
 
     // Events
     on_click(fn) { if (typeof fn === "function") node.events.click = fn; return proxy; },
@@ -272,6 +313,12 @@ function makeBuilder(kind, opts = {}) {
       else if (typeof fn === "function") node.events.mouseUpLeft = fn;
       return proxy;
     },
+    on_window_mouse_up(btn, fn) {
+      if (typeof btn === "function") node.events.windowMouseUpLeft = btn;
+      else if (typeof fn === "function") node.events.windowMouseUpLeft = fn;
+      return proxy;
+    },
+    on_key_down(fn) { if (typeof fn === "function") node.events.keyDown = fn; return proxy; },
     on_mouse_move(fn) { if (typeof fn === "function") node.events.mouseMove = fn; return proxy; },
     on_size_change(fn) { if (typeof fn === "function") node.events.sizeChange = fn; return proxy; },
   };
@@ -279,7 +326,7 @@ function makeBuilder(kind, opts = {}) {
   const proxy = new Proxy(api, {
     get(target, prop) {
       if (prop in target) return target[prop];
-      if (prop === "then") return undefined;
+      if (prop === "then" || prop === "__gpuiEntity") return undefined;
       if (typeof prop === "symbol") return undefined;
       if (!STYLE_KEYS_NOOP.has(prop) && !noopWarned.has(prop)) {
         noopWarned.add(prop);
@@ -342,6 +389,24 @@ export function paint_path(pathObj, color) {
   });
 }
 
+export function makeInputBuilder(inputState) {
+  return makeBuilder("input", {
+    inputState,
+    baseStyle: {
+      background: "transparent",
+      border: "none",
+      outline: "none",
+      padding: "0px",
+      margin: "0px",
+      fontFamily: "inherit",
+      width: "100%",
+      color: "inherit",
+      userSelect: "text",
+      WebkitUserSelect: "text",
+    },
+  });
+}
+
 if (typeof globalThis !== "undefined") {
   if (!globalThis.window) globalThis.window = globalThis;
   globalThis.window.paint_path = paint_path;
@@ -395,6 +460,12 @@ function injectSvg(el, assetPath) {
     svgEl.style.display = "block";
     if (!svgEl.hasAttribute("fill")) {
       svgEl.setAttribute("fill", "currentColor");
+    }
+    for (const shape of svgEl.querySelectorAll("*")) {
+      const f = (shape.getAttribute("fill") || "").trim().toLowerCase();
+      if (f === "#000" || f === "#000000" || f === "black") shape.setAttribute("fill", "currentColor");
+      const s = (shape.getAttribute("stroke") || "").trim().toLowerCase();
+      if (s === "#000" || s === "#000000" || s === "black") shape.setAttribute("stroke", "currentColor");
     }
   }
 }
@@ -474,10 +545,75 @@ function applyElementStyles(el, vnode) {
   el.__appliedStyleKeys = nextKeys;
 }
 
+const windowMouseUpRegistry = new WeakMap();
+
+function registerWindowMouseUp(doc, el) {
+  if (!doc) return;
+  let set = windowMouseUpRegistry.get(doc);
+  if (!set) {
+    set = new Set();
+    windowMouseUpRegistry.set(doc, set);
+    const targetWin = doc.defaultView || (typeof window !== "undefined" ? window : null);
+    targetWin?.addEventListener?.("mouseup", (e) => {
+      if (e.button !== 0) return;
+      for (const item of [...set]) {
+        if (!item.parentNode && item.isConnected === false) {
+          set.delete(item);
+          continue;
+        }
+        const vn = item.__gpuiVNode;
+        const fn = vn?.events?.windowMouseUpLeft;
+        if (!fn) {
+          set.delete(item);
+          continue;
+        }
+        const rect = item.getBoundingClientRect ? item.getBoundingClientRect() : { left: 0, top: 0 };
+        const evtCx = makeBoundEvtCx(item.__gpuiCx, e);
+        fn({
+          x: (e.clientX || 0) - rect.left,
+          y: (e.clientY || 0) - rect.top,
+          clientX: e.clientX || 0,
+          clientY: e.clientY || 0,
+          button: e.button,
+          click_count: e.detail || 1,
+          stop_propagation: () => e.stopPropagation?.(),
+          prevent_default: () => e.preventDefault?.(),
+        }, evtCx);
+      }
+    });
+  }
+  set.add(el);
+}
+
+function makeBoundEvtCx(cx, domEvent) {
+  const evtCx = {
+    __stopped: false,
+    notify: (target) => cx?.notify?.(target),
+    spawn: (fn, opts) => cx?.spawn?.(fn, opts),
+    sleep: (ms) => cx?.sleep?.(ms),
+    timer: cx?.timer,
+    open_url: (url) => cx?.open_url?.(url),
+    write_to_clipboard: (txt) => cx?.write_to_clipboard?.(txt),
+    read_from_clipboard: () => cx?.read_from_clipboard?.(),
+    focus_handle: () => cx?.focus_handle?.(),
+    new: (Cls, p) => cx?.new?.(Cls, p),
+    listener: (f) => f,
+    stop_propagation: () => {
+      evtCx.__stopped = true;
+      domEvent?.stopPropagation?.();
+    },
+  };
+  return evtCx;
+}
+
 function bindEvents(el, vnode, cx, doc, tipCtrl) {
   el.__gpuiVNode = vnode;
   el.__gpuiCx = cx;
   vnode.__hovered = Boolean(el.__gpuiIsHovered);
+
+  if (vnode.events.windowMouseUpLeft) {
+    registerWindowMouseUp(doc, el);
+  }
 
   if (el.__gpuiListenersAttached) {
     if (vnode.events.sizeChange && el.__gpuiLastObservedW !== undefined) {
@@ -486,13 +622,7 @@ function bindEvents(el, vnode, cx, doc, tipCtrl) {
   } else {
     el.__gpuiListenersAttached = true;
 
-    const makeEvtCx = (domEvent) => ({
-      notify: () => cx?.notify?.(),
-      spawn: (fn) => cx?.spawn?.(fn),
-      sleep: (ms) => cx?.sleep?.(ms),
-      timer: cx?.timer,
-      stop_propagation: () => domEvent?.stopPropagation?.(),
-    });
+    const makeEvtCx = (domEvent) => makeBoundEvtCx(el.__gpuiCx, domEvent);
 
     const makeMouseEvent = (e) => {
       const rect = el.getBoundingClientRect();
@@ -512,6 +642,28 @@ function bindEvents(el, vnode, cx, doc, tipCtrl) {
       const vn = el.__gpuiVNode;
       if (vn?.events?.click && e.button === 0) {
         vn.events.click(makeMouseEvent(e), makeEvtCx(e));
+      }
+    });
+
+    el.addEventListener("keydown", (e) => {
+      const vn = el.__gpuiVNode;
+      if (!vn?.events?.keyDown) return;
+      const key = String(e.key || "").toLowerCase();
+      const keystroke = (e.shiftKey && key === "tab") ? "shift-tab" : key;
+      const evtCx = makeEvtCx(e);
+      vn.events.keyDown({
+        key,
+        keystroke,
+        shift: Boolean(e.shiftKey),
+        modifiers: {
+          shift: Boolean(e.shiftKey),
+          control: Boolean(e.ctrlKey),
+          alt: Boolean(e.altKey),
+          platform: Boolean(e.metaKey),
+        },
+      }, evtCx);
+      if (evtCx.__stopped && (key === "tab" || key === "escape")) {
+        e.preventDefault?.();
       }
     });
 
@@ -584,10 +736,12 @@ function bindEvents(el, vnode, cx, doc, tipCtrl) {
 
 function vnodeTag(vn) {
   if (typeof vn === "string" || typeof vn === "number") return "#text";
+  if (vn?.__gpuiEntity === true) return "#entity";
   const d = vn?.__vnodeData || vn;
   if (!d) return "#empty";
   if (d.kind === "image") return "img";
   if (d.kind === "paint_path") return "svg";
+  if (d.kind === "input") return "input";
   return "div";
 }
 
@@ -611,6 +765,15 @@ function patchChildList(parentEl, rawChildren, cx, doc, tipCtrl) {
   let poolCursor = 0;
 
   const takeReuseCandidate = (vn) => {
+    if (vn?.__gpuiEntity === true) {
+      for (const cand of existingPool) {
+        if (!used.has(cand) && cand.nodeType === 1 && cand.__gpuiEntity === vn) {
+          used.add(cand);
+          return cand;
+        }
+      }
+      return null;
+    }
     const d = vn?.__vnodeData || vn;
     if (d?.id && existingById.has(d.id)) {
       const found = existingById.get(d.id);
@@ -624,7 +787,7 @@ function patchChildList(parentEl, rawChildren, cx, doc, tipCtrl) {
       : vnodeTag(vn).toUpperCase();
     for (let i = poolCursor; i < existingPool.length; i += 1) {
       const cand = existingPool[i];
-      if (used.has(cand) || (cand.nodeType === 1 && cand.__gpuiId && cand.__gpuiId !== d?.id)) continue;
+      if (used.has(cand) || (cand.nodeType === 1 && cand.__gpuiId && cand.__gpuiId !== d?.id) || cand.__gpuiEntity) continue;
       if (wantNodeName === "#text" && cand.nodeType === 3) {
         used.add(cand);
         poolCursor = i + 1;
@@ -736,9 +899,78 @@ export function patchOne(existing, vnodeInput, cx, doc = document, tipCtrl = nul
     return doc.createTextNode(txt);
   }
 
+  if (vnodeInput?.__gpuiEntity === true) {
+    const entity = vnodeInput;
+    const entityCx = entity._cx || cx;
+    const subTree = entity.view?.render?.(entityCx);
+    const dom = patchOne(existing, subTree, entityCx, doc, tipCtrl);
+    if (dom && dom.nodeType === 1) {
+      dom.__gpuiEntity = entity;
+    }
+    entity._el = dom;
+    entity._doc = doc;
+    entity._tipCtrl = tipCtrl;
+    return dom;
+  }
+
   const vnode = vnodeInput?.__vnodeData || vnodeInput;
   if (!vnode || !vnode.__vnode) {
     return doc.createTextNode("");
+  }
+
+  if (vnode.kind === "input") {
+    const el = (existing && existing.nodeType === 1 && existing.getAttribute("data-kind") === "input")
+      ? existing
+      : doc.createElement("input");
+    el.setAttribute("data-kind", "input");
+    el.setAttribute("spellcheck", "false");
+    el.setAttribute("autocomplete", "off");
+    if (vnode.id) { el.id = vnode.id; el.__gpuiId = vnode.id; }
+    else { el.removeAttribute("id"); el.__gpuiId = null; }
+    const st = vnode.inputState;
+    el.__gpuiInputState = st;
+    if (!el.__gpuiInputListenersAttached) {
+      el.__gpuiInputListenersAttached = true;
+      el.addEventListener("input", (e) => {
+        el.__gpuiInputState?._setFromDom?.(el.value, makeBoundEvtCx(el.__gpuiCx, e));
+      });
+      el.addEventListener("focus", (e) => {
+        el.__gpuiInputState?._setFocusedFromDom?.(true, makeBoundEvtCx(el.__gpuiCx, e));
+      });
+      el.addEventListener("blur", (e) => {
+        el.__gpuiInputState?._setFocusedFromDom?.(false, makeBoundEvtCx(el.__gpuiCx, e));
+      });
+      el.addEventListener("keydown", (e) => {
+        if (String(e.key || "") === "Enter") {
+          e.preventDefault?.();
+          e.stopPropagation?.();
+          const curSt = el.__gpuiInputState;
+          if (curSt) curSt.emit("submit", { value: curSt.value() }, makeBoundEvtCx(el.__gpuiCx, e));
+        }
+      });
+    }
+    bindEvents(el, vnode, cx, doc, tipCtrl);
+    applyElementStyles(el, vnode);
+    if (st) {
+      st._domInput = el;
+      const wantType = st._masked ? "password" : "text";
+      if (el.type !== wantType) el.type = wantType;
+      const wantPlaceholder = st.placeholder || "";
+      if (el.placeholder !== wantPlaceholder) el.placeholder = wantPlaceholder;
+      const curVal = st.value();
+      if (el.value !== curVal) el.value = curVal;
+      if (st._wantFocus) {
+        st._wantFocus = false;
+        const scheduleFocus = () => {
+          try { el.focus?.({ preventScroll: true }); } catch (_) {
+            try { el.focus?.(); } catch (_) {}
+          }
+        };
+        if (typeof queueMicrotask === "function") queueMicrotask(scheduleFocus);
+        else scheduleFocus();
+      }
+    }
+    return el;
   }
 
   if (vnode.kind === "paint_path") {
@@ -795,6 +1027,15 @@ export function patchOne(existing, vnodeInput, cx, doc = document, tipCtrl = nul
   bindEvents(el, vnode, cx, doc, tipCtrl);
   applyElementStyles(el, vnode);
 
+  if (vnode.scrollHandle) {
+    vnode.scrollHandle._el = el;
+  }
+  if (vnode.focusHandle) {
+    if (el.getAttribute("tabindex") === null) el.setAttribute("tabindex", "-1");
+    if (!vnode.style.outline) el.style.outline = "none";
+    vnode.focusHandle._el = el;
+  }
+
   if (vnode.kind === "svg") {
     injectSvg(el, vnode.asset);
     return el;
@@ -802,6 +1043,131 @@ export function patchOne(existing, vnodeInput, cx, doc = document, tipCtrl = nul
 
   patchChildList(el, vnode.children, cx, doc, tipCtrl);
   return el;
+}
+
+export function patchEntity(entity) {
+  if (!entity || entity._released || !entity._el || !entity._el.parentNode) return false;
+  const doc = entity._doc || (typeof document !== "undefined" ? document : null);
+  if (!doc) return false;
+  const parent = entity._el.parentNode;
+  const prev = entity._el;
+  const next = patchOne(prev, entity, entity._cx, doc, entity._tipCtrl || null);
+  if (next !== prev && parent) {
+    parent.replaceChild(next, prev);
+  }
+  entity._tipCtrl?.refresh?.();
+  return true;
+}
+
+let measureCanvasCtx = undefined;
+const textWidthCache = new Map();
+const TEXT_WIDTH_CACHE_MAX = 2048;
+
+function getMeasureCanvasCtx() {
+  if (measureCanvasCtx !== undefined) return measureCanvasCtx;
+  try {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const canvas = document.createElement("canvas");
+      measureCanvasCtx = canvas?.getContext?.("2d") || null;
+      return measureCanvasCtx;
+    }
+  } catch (_) { /* ignore canvas unavailability */ }
+  measureCanvasCtx = null;
+  return null;
+}
+
+function measureBrowserTextW(str, pxSize, bold, view) {
+  const text = String(str ?? "");
+  if (!text) return 0;
+  const ctx = getMeasureCanvasCtx();
+  if (!ctx) {
+    return typeof view?.estTextW === "function" ? view.estTextW(text, pxSize, bold) : Math.ceil(text.length * pxSize * 0.6);
+  }
+  const key = `${bold ? 1 : 0}|${pxSize}|${text}`;
+  const cached = textWidthCache.get(key);
+  if (cached !== undefined) return cached;
+  ctx.font = `${bold ? 600 : 400} ${pxSize}px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif`;
+  try {
+    ctx.letterSpacing = "-0.015em";
+  } catch (_) { /* older engines ignore letterSpacing */ }
+  const width = Math.ceil(ctx.measureText(text).width) + 1;
+  if (textWidthCache.size >= TEXT_WIDTH_CACHE_MAX) {
+    textWidthCache.clear();
+  }
+  textWidthCache.set(key, width);
+  return width;
+}
+
+export function installBrowserStageLayout(view, customMeasureFn = null) {
+  if (!view || typeof view.acctPillLayout !== "function") return view;
+  const origAcctPillLayout = view.acctPillLayout;
+  const measure = typeof customMeasureFn === "function"
+    ? customMeasureFn
+    : (str, pxSize, bold) => measureBrowserTextW(str, pxSize, bold, view);
+
+  view.acctPillLayout = function browserAcctPillLayout(W, agentW = null) {
+    const base = origAcctPillLayout.call(this, W, agentW);
+    if (!base || !Array.isArray(base.rows)) return base;
+
+    const effW = W === undefined ? (this.size?.width || 336) : W;
+    const { BORDER, PAD_X, DIVIDER_W, ax, agentW: effAgentW, minSky, maxAcctW, rows } = base;
+
+    for (const spec of rows) {
+      const nameW = measure(spec.name, 11, true);
+      const modelW = spec.model ? measure(spec.model, 9.5, false) : 0;
+      spec.nameW = nameW;
+      spec.modelW = modelW;
+      spec.pillNameW = nameW;
+      spec.pillModelW = modelW;
+      spec.fullNeed = BORDER + PAD_X * 2 + nameW + (spec.model ? DIVIDER_W + modelW : 0);
+    }
+
+    const maxFullNeed = Math.max(0, ...rows.map((r) => r.fullNeed));
+    const pillW = Math.max(64, Math.min(maxAcctW, Math.round(maxFullNeed)));
+    const sx = Math.max(ax + effAgentW + minSky, effW - ax - pillW);
+    const acctW = Math.max(64, Math.min(pillW, effW - ax - sx));
+
+    for (const spec of rows) {
+      if (!spec.model) {
+        spec.rowNameMax = Math.max(0, acctW - BORDER - PAD_X * 2);
+        spec.rowModelMax = 0;
+        spec.nameTxt = spec.name;
+        spec.modelTxt = "";
+      } else {
+        const rowInnerW = Math.max(0, acctW - BORDER - PAD_X * 2 - DIVIDER_W);
+        if (spec.pillNameW + spec.pillModelW <= rowInnerW) {
+          spec.rowModelMax = spec.pillModelW;
+          spec.rowNameMax = Math.max(spec.pillNameW, rowInnerW - spec.pillModelW);
+        } else {
+          const halfModel = Math.ceil(rowInnerW * 0.50);
+          const halfName = Math.max(0, rowInnerW - halfModel);
+          if (spec.pillNameW <= halfName) {
+            spec.rowNameMax = spec.pillNameW;
+            spec.rowModelMax = Math.max(0, rowInnerW - spec.rowNameMax);
+          } else if (spec.pillModelW <= halfModel) {
+            spec.rowModelMax = spec.pillModelW;
+            spec.rowNameMax = Math.max(0, rowInnerW - spec.rowModelMax);
+          } else {
+            spec.rowNameMax = halfName;
+            spec.rowModelMax = halfModel;
+          }
+        }
+        spec.nameTxt = spec.name;
+        spec.modelTxt = spec.model;
+      }
+    }
+
+    return {
+      ...base,
+      pillW: acctW,
+      sx,
+      acctW,
+      sky: sx - (ax + effAgentW),
+      rows,
+    };
+  };
+
+  return view;
 }
 
 export function mountView(container, renderFn, cx, doc = document) {

@@ -1,7 +1,7 @@
 {
   "id": "alma-magpie-bridge",
   "name": "Alma Magpie Bridge",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Render herdr-magpie inside Alma’s workspace Browser or a floating window with embedded or standalone LaunchAgent bridge support.",
   "author": {
     "name": "kopshawn"
@@ -46,6 +46,10 @@
         "title": "Alma Magpie Bridge: Reset Floating Window Position"
       },
       {
+        "id": "almaMagpie.openMagpie",
+        "title": "Alma Magpie Bridge: Open Magpie"
+      },
+      {
         "id": "almaMagpie.menu",
         "title": "Alma Magpie Bridge: Choose Window"
       },
@@ -84,6 +88,11 @@
           "type": "boolean",
           "default": false,
           "description": "Use a compact status bar label (● M) to preserve visibility in narrow chat panes"
+        },
+        "almaMagpie.autoOpenBlankBrowser": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically open Magpie when switching to a workspace whose right Browser panel is open and blank (Ready to browse)"
         }
       }
     }

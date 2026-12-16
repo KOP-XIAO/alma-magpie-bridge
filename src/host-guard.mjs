@@ -8,7 +8,8 @@ const ALLOWED_HOST_IMPORTS = {
   herdr: "/shim/herdr.mjs",
 };
 
-const STATIC_IMPORT_RE = /^([ \t]*)import\s+\{([^}]+)\}\s+from\s+["']([^"']+)["'];?/gm;
+const ALLOWED_REWRITTEN_HOSTS = new Set(Object.values(ALLOWED_HOST_IMPORTS));
+const STATIC_IMPORT_RE = /^([ \t]*)import\s+([^;"']+?)\s+from\s+["']([^"']+)["'];?/gm;
 
 /**
  * Resolve candidate directories containing `mods/routing/main.js`.
@@ -48,25 +49,54 @@ export function resolveModLocation(overrideDir) {
   };
 }
 
+function normalizeRelativeModImport(from, relPath) {
+  if (!from.startsWith("./") || !from.endsWith(".js") || /[\0\\]/.test(from)) {
+    return null;
+  }
+  const baseDir = path.posix.dirname(String(relPath || "main.js").replace(/\\/g, "/"));
+  const joined = baseDir === "." ? from : path.posix.join(baseDir, from);
+  const norm = path.posix.normalize(joined);
+  if (!norm || norm.startsWith("../") || norm.startsWith("/") || norm.includes("..")) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9._/-]+\.js$/.test(norm)) {
+    return null;
+  }
+  return `/mod/${norm}`;
+}
+
 /**
- * Rewrite only the three herdr host ES module imports into browser shim URLs,
- * keeping every other line of mods/routing/main.js untouched.
+ * Rewrite herdr host ES module imports into browser shim URLs and relative
+ * sibling `./*.js` imports into `/mod/*.js`, keeping all mod logic untouched.
  */
-export function rewriteModImports(source) {
+export function rewriteModImports(source, { relPath = "main.js", isEntry } = {}) {
+  const entry = isEntry !== undefined ? Boolean(isEntry) : (String(relPath || "main.js") === "main.js");
   const seen = [];
-  const out = String(source || "").replace(STATIC_IMPORT_RE, (full, indent, names, from) => {
+  const out = String(source || "").replace(STATIC_IMPORT_RE, (full, indent, clause, from) => {
+    if (/(?:^|\n)\s*import\b/.test(clause)) {
+      throw new Error(`Unexpected import statement syntax near: "${from}"`);
+    }
     seen.push(from);
-    const mapped = ALLOWED_HOST_IMPORTS[from];
+    const mapped = ALLOWED_HOST_IMPORTS[from] || normalizeRelativeModImport(from, relPath);
     if (!mapped) {
       throw new Error(`Unsupported host import in mod: "${from}"`);
     }
-    return `${indent}import {${names}} from ${JSON.stringify(mapped)};`;
+    return `${indent}import ${clause} from ${JSON.stringify(mapped)};`;
   });
-  const unmapped = /^\s*import\s+[^;]*from\s+["']([^"']+)["']/m.exec(out);
-  if (unmapped && !Object.values(ALLOWED_HOST_IMPORTS).includes(unmapped[1])) {
-    throw new Error(`Unexpected import statement remaining after rewrite: "${unmapped[1]}"`);
+
+  const bareImport = /^\s*import\s+["']([^"']+)["']/m.exec(out);
+  if (bareImport) {
+    throw new Error(`Unexpected import statement remaining after rewrite: "${bareImport[1]}"`);
   }
-  if (!seen.includes("herdr") || !seen.includes("gpui-kit")) {
+  const checkRe = /^\s*import\s+[^;"']+?\s+from\s+["']([^"']+)["']/gm;
+  let m;
+  while ((m = checkRe.exec(out)) !== null) {
+    const spec = m[1];
+    if (!ALLOWED_REWRITTEN_HOSTS.has(spec) && !/^\/mod\/[A-Za-z0-9._/-]+\.js$/.test(spec)) {
+      throw new Error(`Unexpected import statement remaining after rewrite: "${spec}"`);
+    }
+  }
+  if (entry && (!seen.includes("herdr") || !seen.includes("gpui-kit"))) {
     throw new Error("Source file does not look like a herdr gpui-kit mod");
   }
   return out;
@@ -102,6 +132,34 @@ export function validateReadFilePath(rawPath, modDir, appHome) {
     throw new Error(`Access denied outside routing mod directory: ${rawPath}`);
   }
   return resolved;
+}
+
+const ALLOWED_WRITABLE_MOD_FILES = new Set(["config.json", "config.json.bak"]);
+
+/**
+ * Permit only top-level `.gw-auth.curl` / `.gw-auth-<id>.curl` files staged by
+ * herdr-magpie >= v0.17.0 for `curl -K` Bearer authentication.
+ */
+export function isGatewayAuthCurlFile(fileName) {
+  const name = String(fileName || "");
+  return name === ".gw-auth.curl" || /^\.gw-auth-[A-Za-z0-9._-]{1,64}\.curl$/.test(name);
+}
+
+/**
+ * Restrict writeTextFile access strictly to top-level config.json / config.json.bak
+ * or `.gw-auth*.curl` auth files inside modDir.
+ */
+export function validateWriteFilePath(rawPath, modDir, appHome) {
+  const target = validateReadFilePath(rawPath, modDir, appHome);
+  const baseMod = path.resolve(modDir);
+  const fileName = path.basename(target);
+  if (
+    path.dirname(target) !== baseMod
+    || (!ALLOWED_WRITABLE_MOD_FILES.has(fileName) && !isGatewayAuthCurlFile(fileName))
+  ) {
+    throw new Error(`Access denied for write outside routing config.json: ${rawPath}`);
+  }
+  return target;
 }
 
 /**
@@ -277,41 +335,126 @@ function matchModReleaseUpdateScript(script) {
  *   - { kind: "update_routing_mod", repo, version }
  *   - { kind: "blocked", reason }
  */
-export function validateExecRequest(cmd, args = []) {
+export function validateExecRequest(cmd, args = [], opts = {}, context = {}) {
   const binary = String(cmd || "").trim();
   const list = Array.isArray(args) ? args.map((x) => String(x)) : [];
 
+  if (opts && typeof opts === "object" && opts.on) {
+    return {
+      kind: "blocked",
+      reason: "Remote Herdr host tunneling (opts.on) is not available in Alma Bridge; use Direct URL instead.",
+    };
+  }
+
   if (binary === "curl") {
-    const safeLongFlags = new Set(["--silent", "--show-error", "--fail", "--location", "--head"]);
+    const safeLongFlags = new Set(["--silent", "--show-error", "--fail", "--location", "--head", "--globoff"]);
+    const isSafeProto = (val) => typeof val === "string" && /^=(?:https?|http,https|https,http)$/i.test(val.trim());
+    const resolveAllowedCurlConfig = (cfgPath) => {
+      if (!context?.modDir) {
+        return { ok: false, reason: `Disallowed curl config without modDir: ${cfgPath}` };
+      }
+      const raw = String(cfgPath ?? "").trim();
+      if (!raw || raw === "-") {
+        return { ok: false, reason: `Disallowed curl config target: ${cfgPath}` };
+      }
+      let resolvedCfg;
+      try {
+        resolvedCfg = validateWriteFilePath(raw, context.modDir, context.appHome);
+      } catch (_) {
+        return { ok: false, reason: `Disallowed curl config path: ${cfgPath}` };
+      }
+      if (!isGatewayAuthCurlFile(path.basename(resolvedCfg))) {
+        return { ok: false, reason: `Disallowed curl config file: ${cfgPath}` };
+      }
+      return { ok: true, resolvedCfg };
+    };
+    const normalizedArgs = [...list];
     let urlCount = 0;
+    let afterDoubleDash = false;
     for (let i = 0; i < list.length; i += 1) {
       const a = list[i];
-      if (a === "-o" || a === "--output") {
-        const target = list[++i];
-        if (target !== "/dev/null" && target !== "NUL") {
-          return { kind: "blocked", reason: `Disallowed curl output target: ${target}` };
-        }
+      if (!afterDoubleDash && a === "--") {
+        afterDoubleDash = true;
         continue;
       }
-      if (a === "--max-time" || a === "--connect-timeout") {
-        const secs = list[++i];
-        if (secs === undefined || !/^\d+(?:\.\d+)?$/.test(secs)) {
-          return { kind: "blocked", reason: `Invalid timeout value for ${a}: ${secs}` };
-        }
-        continue;
-      }
-      if (a === "-w" || a === "--write-out") {
-        const fmt = list[++i];
-        if (fmt === undefined || fmt.startsWith("@") || /file:\/\//i.test(fmt) || /[\r\n\0]/.test(fmt)) {
-          return { kind: "blocked", reason: `Disallowed curl write-out format: ${fmt}` };
-        }
-        continue;
-      }
-      if (a.startsWith("-")) {
-        if (/^-[sSfLIi]+$/.test(a) || safeLongFlags.has(a)) {
+      if (!afterDoubleDash) {
+        if (a === "-X" || a === "--request") {
+          const method = list[++i];
+          const upper = String(method || "").trim().toUpperCase();
+          if (upper !== "GET" && upper !== "POST") {
+            return { kind: "blocked", reason: `Disallowed curl HTTP method: ${method}` };
+          }
           continue;
         }
-        return { kind: "blocked", reason: `Disallowed curl flag: ${a}` };
+        if (a.startsWith("--request=")) {
+          const method = a.slice("--request=".length).trim().toUpperCase();
+          if (method !== "GET" && method !== "POST") {
+            return { kind: "blocked", reason: `Disallowed curl HTTP method: ${a}` };
+          }
+          continue;
+        }
+        if (a === "-K" || a === "--config") {
+          const cfgPath = list[++i];
+          if (cfgPath === undefined) {
+            return { kind: "blocked", reason: `Missing value for ${a}` };
+          }
+          const checkCfg = resolveAllowedCurlConfig(cfgPath);
+          if (!checkCfg.ok) {
+            return { kind: "blocked", reason: checkCfg.reason };
+          }
+          normalizedArgs[i] = checkCfg.resolvedCfg;
+          continue;
+        }
+        if (a.startsWith("--config=")) {
+          const cfgPath = a.slice("--config=".length);
+          const checkCfg = resolveAllowedCurlConfig(cfgPath);
+          if (!checkCfg.ok) {
+            return { kind: "blocked", reason: checkCfg.reason };
+          }
+          normalizedArgs[i] = `--config=${checkCfg.resolvedCfg}`;
+          continue;
+        }
+        if (a === "-o" || a === "--output") {
+          const target = list[++i];
+          if (target !== "/dev/null" && target !== "NUL") {
+            return { kind: "blocked", reason: `Disallowed curl output target: ${target}` };
+          }
+          continue;
+        }
+        if (a === "--max-time" || a === "--connect-timeout") {
+          const secs = list[++i];
+          if (secs === undefined || !/^\d+(?:\.\d+)?$/.test(secs)) {
+            return { kind: "blocked", reason: `Invalid timeout value for ${a}: ${secs}` };
+          }
+          continue;
+        }
+        if (a === "--proto" || a === "--proto-redir") {
+          const protoVal = list[++i];
+          if (!isSafeProto(protoVal)) {
+            return { kind: "blocked", reason: `Disallowed curl protocol spec for ${a}: ${protoVal}` };
+          }
+          continue;
+        }
+        if (a.startsWith("--proto=") || a.startsWith("--proto-redir=")) {
+          const protoVal = a.slice(a.indexOf("=") + 1);
+          if (!isSafeProto(protoVal)) {
+            return { kind: "blocked", reason: `Disallowed curl protocol spec: ${a}` };
+          }
+          continue;
+        }
+        if (a === "-w" || a === "--write-out") {
+          const fmt = list[++i];
+          if (fmt === undefined || fmt.startsWith("@") || /file:\/\//i.test(fmt) || /\0|%output\s*\{/i.test(fmt)) {
+            return { kind: "blocked", reason: `Disallowed curl write-out format: ${fmt}` };
+          }
+          continue;
+        }
+        if (a.startsWith("-")) {
+          if (/^-[sSfLIig]+$/.test(a) || safeLongFlags.has(a)) {
+            continue;
+          }
+          return { kind: "blocked", reason: `Disallowed curl flag: ${a}` };
+        }
       }
       if (/^https?:\/\//i.test(a)) {
         let parsed;
@@ -329,7 +472,7 @@ export function validateExecRequest(cmd, args = []) {
     if (urlCount === 0) {
       return { kind: "blocked", reason: "curl requires an explicit http(s) URL" };
     }
-    return { kind: "spawn", bin: "curl", args: list };
+    return { kind: "spawn", bin: "curl", args: normalizedArgs };
   }
 
   if (binary === "magpie") {

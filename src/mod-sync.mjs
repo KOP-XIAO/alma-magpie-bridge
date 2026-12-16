@@ -38,6 +38,12 @@ export function copyTreePreservingConfig(srcDir, destDir) {
   const mainSrc = path.join(srcDir, "main.js");
   const hasMain = fs.existsSync(mainSrc);
   copyTreeRec(srcDir, destDir, hasMain);
+  for (const entry of fs.readdirSync(destDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".js") || entry.name === "main.js") continue;
+    if (!fs.existsSync(path.join(srcDir, entry.name))) {
+      try { fs.rmSync(path.join(destDir, entry.name), { force: true }); } catch { /* ignore */ }
+    }
+  }
   if (hasMain) {
     const dstMain = path.join(destDir, "main.js");
     const tmpMain = path.join(destDir, ".main.js.tmp");

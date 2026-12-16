@@ -1,7 +1,9 @@
 // Browser-side `herdr` host module shim talking to alma-magpie-bridge.
 
 const DARK_THEME = {
+  background: "#14161a",
   surface: "#181b20",
+  popover: "#181b20",
   canvas: "#111317",
   raised: "#1e2229",
   selected: "#29303d",
@@ -15,7 +17,9 @@ const DARK_THEME = {
 };
 
 const LIGHT_THEME = {
+  background: "#f6f7f9",
   surface: "#f6f7f9",
+  popover: "#ffffff",
   canvas: "#ffffff",
   raised: "#eef0f4",
   selected: "#dde6f5",
@@ -27,6 +31,8 @@ const LIGHT_THEME = {
   accent: "#2d6cdf",
   blocked: "#c08428",
 };
+
+const localShared = new Map();
 
 const getBoot = () => globalThis.__ALMA_MAGPIE_BOOT__ || {};
 
@@ -67,9 +73,14 @@ export function appHome() {
 }
 
 function hostWindow() {
+  const visible = typeof document === "undefined" ? true : !document.hidden;
+  const active = typeof document === "undefined" || typeof document.hasFocus !== "function"
+    ? visible
+    : (visible && document.hasFocus());
   return {
     platform: "macos",
-    visible: typeof document === "undefined" ? true : !document.hidden,
+    visible,
+    active,
   };
 }
 
@@ -83,6 +94,18 @@ export function layout() {
     content: { mod: "routing" },
     hidden: typeof document !== "undefined" && Boolean(document.hidden),
   };
+}
+
+export function props() {
+  return {};
+}
+
+export function layoutOptions() {
+  return {};
+}
+
+export async function hc(_args = []) {
+  return { code: 0, stdout: '{"machines":[]}', stderr: "" };
 }
 
 export { hostWindow as window };
@@ -143,6 +166,17 @@ export async function readTextFile(filePath) {
   return String(res.content ?? "");
 }
 
+export async function writeTextFile(filePath, content, expected = null) {
+  const boot = getBoot();
+  if (boot.demo) return null;
+  await apiPost("/api/writefile", {
+    path: filePath,
+    content: String(content ?? ""),
+    expected,
+  }, 5000);
+  return null;
+}
+
 export function notify(n = {}) {
   const boot = getBoot();
   if (typeof document !== "undefined") {
@@ -174,7 +208,12 @@ export function notify(n = {}) {
   }).catch(() => {});
 }
 
+export function shared(key) {
+  return localShared.get(key);
+}
+
 export function setShared(key, value) {
+  localShared.set(key, value);
   const boot = getBoot();
   fetch("/api/shared", {
     method: "POST",

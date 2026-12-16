@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { setImmediate as settle } from 'node:timers/promises';
+import { setImmediate as settle, setTimeout as delay } from 'node:timers/promises';
 import { activate, buildPopoverItems, formatStatusBarText } from '../alma-plugin/main.js';
 import {
   clearActionPopoverCaches,
@@ -26,6 +26,8 @@ async function host(t, first, extraServices = {}) {
   const execute = t.mock.fn();
   const openPreview = t.mock.fn(async () => undefined);
   const isFloatingPanelRunning = t.mock.fn(async () => false);
+  const isSidebarOpen = t.mock.fn(async () => false);
+  const openMagpiePanel = t.mock.fn(async () => undefined);
   const exec = t.mock.fn(async () => ({ stdout: '', stderr: '' }));
   const syncRoutingMod = t.mock.fn(async () => ({ repo: 'dorokuma/herdr-magpie', ref: 'main', destDir: '/tmp/mod', version: '0.6.1' }));
   const interval = t.mock.method(globalThis, 'setInterval', () => undefined);
@@ -33,6 +35,7 @@ async function host(t, first, extraServices = {}) {
   const commands = new Map();
   const settings = new Map();
   const settingsListeners = new Set();
+  const eventListeners = new Map();
   const responses = Array.isArray(first) ? [...first] : [first];
   const fetch = t.mock.method(globalThis, 'fetch', async () => {
     assert.ok(responses.length, 'unexpected status request');
@@ -52,6 +55,13 @@ async function host(t, first, extraServices = {}) {
       },
     },
     logger: { info() {}, warn() {} },
+    events: {
+      on(name, fn) {
+        if (!eventListeners.has(name)) eventListeners.set(name, new Set());
+        eventListeners.get(name).add(fn);
+        return { dispose: () => eventListeners.get(name)?.delete(fn) };
+      },
+    },
     commands: { execute, register(id, command) {
       const key = `${context.id}.${id}`;
       commands.set(key, command.handler);
@@ -71,6 +81,8 @@ async function host(t, first, extraServices = {}) {
     manageBridge: false,
     openPreview,
     isFloatingPanelRunning,
+    isSidebarOpen,
+    openMagpiePanel,
     exec,
     syncRoutingMod,
     ...extraServices,
@@ -81,9 +93,12 @@ async function host(t, first, extraServices = {}) {
   const tick = interval.mock.calls[0].arguments[0];
   const poll = response => { responses.push(response); return tick(); };
   return {
-    plugin, buttons, commands, notifications, settings, tick, poll, responses,
+    plugin, buttons, commands, notifications, settings, tick, poll, responses, interval,
+    emitEvent: (name, payload) => {
+      for (const fn of eventListeners.get(name) || []) fn(payload);
+    },
     updateSetting: (key, val) => context.settings.update(key, val),
-    fetch, chooseWindow, showWarning, execute, openPreview, isFloatingPanelRunning, exec, syncRoutingMod,
+    fetch, chooseWindow, showWarning, execute, openPreview, isFloatingPanelRunning, isSidebarOpen, openMagpiePanel, exec, syncRoutingMod,
   };
 }
 
@@ -153,6 +168,7 @@ test('the single Magpie button dispatches native and extended choices directly w
     'almaMagpie.open',
     'almaMagpie.pip',
     'almaMagpie.resetFloatingFrame',
+    'almaMagpie.openMagpie',
     'almaMagpie.menu',
     'almaMagpie.checkUpdates',
     'almaMagpie.syncMod',
@@ -161,15 +177,16 @@ test('the single Magpie button dispatches native and extended choices directly w
     assert.ok(h.commands.has(`alma-magpie-bridge.${cmd}`));
   }
   const menu = h.commands.get(h.buttons[0].command);
-  for (const picked of ['sidebar', 'floating', 'reset-floating', 'close-floating', 'demo-floating', 'sync-mod', null, 'unrelated.command']) {
+  for (const picked of ['sidebar', 'floating', 'reset-floating', 'close-floating', 'open-magpie', 'sync-mod', null, 'unrelated.command']) {
     h.chooseWindow.mock.mockImplementationOnce(async () => picked);
     await menu();
   }
   assert.equal(h.execute.mock.callCount(), 0);
   assert.deepEqual(
     h.openPreview.mock.calls.map(c => c.arguments[1]),
-    [{}, { pip: true }, { pip: true, resetFrame: true }, { pip: true, action: 'close' }, { pip: true, demo: true }]
+    [{}, { pip: true }, { pip: true, resetFrame: true }, { pip: true, action: 'close' }]
   );
+  assert.equal(h.openMagpiePanel.mock.callCount(), 1);
   assert.equal(h.syncRoutingMod.mock.callCount(), 1);
   assert.equal(h.showWarning.mock.callCount(), 0);
 });
@@ -299,6 +316,8 @@ test('default menu falls back to Alma native ui.showQuickPick when ActionPopover
   const quickPickCalls = [];
   const warnings = [];
   const openPreview = t.mock.fn(async () => undefined);
+  const openMagpiePanel = t.mock.fn(async () => undefined);
+  let sidebarOpen = false;
   let floatingOpen = false;
   let nextPick;
   const commands = new Map();
@@ -328,6 +347,8 @@ test('default menu falls back to Alma native ui.showQuickPick when ActionPopover
   const plugin = await activate(context, undefined, {
     manageBridge: false,
     openPreview,
+    openMagpiePanel,
+    isSidebarOpen: async () => sidebarOpen,
     isFloatingPanelRunning: async () => floatingOpen,
     readModVersion: () => '0.6.1',
     pickActionWithPopover: async () => {
@@ -345,19 +366,28 @@ test('default menu falls back to Alma native ui.showQuickPick when ActionPopover
   assert.equal(quickPickCalls[0].opts.title, 'Alma Magpie Bridge');
   assert.deepEqual(
     quickPickCalls[0].items.map(i => i.value),
-    ['sidebar', 'floating', 'demo-floating', ...(process.platform === 'darwin' ? ['toggle-service'] : []), 'check-updates', 'sync-mod', 'open-logs']
+    ['sidebar', 'floating', 'open-magpie', ...(process.platform === 'darwin' ? ['toggle-service'] : []), 'check-updates', 'sync-mod', 'open-logs']
   );
+  assert.equal(quickPickCalls[0].items[0].description, 'Docked in Alma Browser');
+  assert.equal(quickPickCalls[0].items[1].description, 'Always-on-top panel');
   assert.equal(
     quickPickCalls[0].items.find(i => i.value === 'sync-mod')?.description,
     'v0.6.1 · dorokuma/herdr-magpie'
   );
   assert.deepEqual(openPreview.mock.calls[0].arguments[1], { pip: true });
 
+  sidebarOpen = true;
   floatingOpen = true;
+  nextPick = 'open-magpie';
+  await menu();
+  assert.equal(quickPickCalls[1].items[0].description, '✓ Active · Docked in Alma Browser');
+  assert.equal(quickPickCalls[1].items[1].label, 'Floating Window');
+  assert.equal(quickPickCalls[1].items[1].description, '✓ Active · Always-on-top panel');
+  assert.ok(quickPickCalls[1].items.some(i => i.value === 'close-floating'));
+  assert.equal(openMagpiePanel.mock.callCount(), 1);
+
   nextPick = 'sidebar';
   await menu();
-  assert.equal(quickPickCalls[1].items[1].label, 'Focus Floating Window');
-  assert.ok(quickPickCalls[1].items.some(i => i.value === 'close-floating'));
   assert.deepEqual(openPreview.mock.calls[1].arguments[1], {});
 
   nextPick = undefined;
@@ -368,6 +398,8 @@ test('default menu falls back to Alma native ui.showQuickPick when ActionPopover
 test('default menu uses ActionPopover items and dispatches selection', async t => {
   const popoverCalls = [];
   const openPreview = t.mock.fn(async () => undefined);
+  const openMagpiePanel = t.mock.fn(async () => undefined);
+  let sidebarOpen = false;
   let floatingOpen = false;
   let nextPopoverValue = 'floating';
   const commands = new Map();
@@ -397,6 +429,8 @@ test('default menu uses ActionPopover items and dispatches selection', async t =
     manageBridge: false,
     almaApiUrl: 'http://127.0.0.1:23999/',
     openPreview,
+    openMagpiePanel,
+    isSidebarOpen: async () => sidebarOpen,
     isFloatingPanelRunning: async () => floatingOpen,
     readModVersion: () => '0.6.1',
     pickActionWithPopover: async (opts) => {
@@ -407,13 +441,13 @@ test('default menu uses ActionPopover items and dispatches selection', async t =
   t.after(() => plugin.dispose());
   await settle();
 
-  const built = buildPopoverItems({ floatingOpen: false, bridgeOffline: false, serviceEnabled: true, version: '0.6.1', modVersion: '0.6.1' });
+  const built = buildPopoverItems({ sidebarOpen: false, floatingOpen: false, bridgeOffline: false, serviceEnabled: true, version: '0.6.1', modVersion: '0.6.1' });
   assert.deepEqual(
     built.map(i => i.kind === 'separator' ? 'separator' : i.title),
     [
       'Sidebar',
       'Floating Window',
-      'Demo Window',
+      'Open Magpie',
       'separator',
       'Keep Running Without Alma',
       'Check for Updates',
@@ -421,9 +455,15 @@ test('default menu uses ActionPopover items and dispatches selection', async t =
       'View Bridge Logs',
     ]
   );
+  assert.equal(built.find(i => i.value === 'sidebar')?.symbol, 'sidebar.right');
+  assert.equal(built.find(i => i.value === 'sidebar')?.checked, false);
+  assert.equal(built.find(i => i.value === 'floating')?.checked, false);
   assert.equal(built.find(i => i.value === 'toggle-service')?.checked, true);
   assert.equal(built.find(i => i.value === 'check-updates')?.subtitle, 'v0.6.1');
   assert.equal(built.find(i => i.value === 'sync-mod')?.subtitle, 'v0.6.1');
+  const activeSidebar = buildPopoverItems({ sidebarOpen: true, floatingOpen: false, version: '0.6.1' });
+  assert.equal(activeSidebar.find(i => i.value === 'sidebar')?.checked, true);
+  assert.equal(activeSidebar.find(i => i.value === 'floating')?.checked, false);
   const withoutModVer = buildPopoverItems({ version: '0.6.1', modVersion: '' });
   assert.equal('subtitle' in withoutModVer.find(i => i.value === 'sync-mod'), false);
 
@@ -433,15 +473,25 @@ test('default menu uses ActionPopover items and dispatches selection', async t =
   assert.equal(popoverCalls[0].items.find(i => i.value === 'sync-mod')?.subtitle, 'v0.6.1');
   assert.deepEqual(openPreview.mock.calls[0].arguments[1], { pip: true });
 
+  sidebarOpen = true;
   floatingOpen = true;
   nextPopoverValue = 'close-floating';
   await menu();
-  assert.equal(popoverCalls[1].items[1].title, 'Focus Floating Window');
+  assert.equal(popoverCalls[1].items[0].title, 'Sidebar');
+  assert.equal(popoverCalls[1].items[0].checked, true);
+  assert.equal(popoverCalls[1].items[1].title, 'Floating Window');
+  assert.equal(popoverCalls[1].items[1].checked, true);
   assert.equal(popoverCalls[1].items[2].title, 'Close Floating Window');
   assert.equal(popoverCalls[1].items[3].title, 'Reset Floating Position');
   assert.deepEqual(openPreview.mock.calls[1].arguments[1], { pip: true, action: 'close' });
-  const closedMenu = buildPopoverItems({ floatingOpen: false, version: '0.8.0' });
+
+  nextPopoverValue = 'open-magpie';
+  await menu();
+  assert.equal(openMagpiePanel.mock.callCount(), 1);
+
+  const closedMenu = buildPopoverItems({ floatingOpen: false, version: '0.8.2' });
   assert.equal(closedMenu.some(i => i.value === 'reset-floating'), false);
+  assert.equal(closedMenu.find(i => i.value === 'floating')?.checked, false);
 });
 
 test('resolveAlmaPopoverTheme extracts Alma settings and plugin-themes overrides', async t => {
@@ -652,9 +702,10 @@ test('getCachedAlmaPopoverTheme serves cached theme across clicks and clearActio
   assert.equal(fetchMock.mock.callCount(), 4);
 });
 
-test('showActions does not stall when isFloatingPanelRunning hangs and tracks pip open state', async t => {
+test('showActions does not stall when probes hang and tracks sidebar and pip open state', async t => {
   const h = await host(t, sample(null), {
     isFloatingPanelRunning: () => new Promise(() => {}),
+    isSidebarOpen: () => new Promise(() => {}),
   });
   const menu = h.commands.get(h.buttons[0].command);
   const t0 = Date.now();
@@ -663,10 +714,17 @@ test('showActions does not stall when isFloatingPanelRunning hangs and tracks pi
   const elapsed = Date.now() - t0;
   assert.ok(elapsed < 500, `Expected non-blocking menu open, took ${elapsed}ms`);
   assert.equal(h.chooseWindow.mock.calls[0].arguments[0].floatingOpen, false);
+  assert.equal(h.chooseWindow.mock.calls[0].arguments[0].sidebarOpen, false);
+
+  h.chooseWindow.mock.mockImplementationOnce(async () => 'sidebar');
+  await menu();
+  assert.equal(h.chooseWindow.mock.calls[1].arguments[0].floatingOpen, true);
+  assert.equal(h.chooseWindow.mock.calls[1].arguments[0].sidebarOpen, false);
 
   h.chooseWindow.mock.mockImplementationOnce(async () => 'close-floating');
   await menu();
-  assert.equal(h.chooseWindow.mock.calls[1].arguments[0].floatingOpen, true);
+  assert.equal(h.chooseWindow.mock.calls[2].arguments[0].floatingOpen, true);
+  assert.equal(h.chooseWindow.mock.calls[2].arguments[0].sidebarOpen, true);
 });
 
 test('status bar item stays left-aligned and supports compactStatusBar formatting and live toggling', async t => {
@@ -712,11 +770,129 @@ test('package.json matches root manifest.json identity, version and plugin impor
   assert.equal(manifest.id, 'alma-magpie-bridge');
   assert.equal(manifest.name, 'Alma Magpie Bridge');
   assert.equal(manifest.main, 'alma-plugin/main.js');
-  assert.equal(manifest.version, '0.8.1');
+  assert.equal(manifest.version, '0.8.2');
   assert.equal(pkg.version, manifest.version);
   for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
     if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;
     const src = fs.readFileSync(new URL(`../alma-plugin/${name}`, import.meta.url), 'utf8');
     assert.equal(/\?v=0\./.test(src), false, `Found hardcoded version tag in alma-plugin/${name}`);
   }
+});
+
+test('bridge sidebarActive drives Sidebar checkmark in 0ms without calling AX isSidebarOpen probe', async t => {
+  let streamCtrl;
+  const firstStatus = Response.json({
+    ok: true,
+    bootId: 'boot-sidebar',
+    sidebarActive: true,
+    lastNotify: null,
+    shared: { 'routing.status': { active: 0 } },
+  });
+  const openStream = new Response(new ReadableStream({
+    start(ctrl) {
+      streamCtrl = ctrl;
+      ctrl.enqueue(new TextEncoder().encode(
+        `event: init\ndata: ${JSON.stringify({ ok: true, bootId: 'boot-sidebar', sidebarActive: true, shared: { 'routing.status': { active: 0 } } })}\n\n`
+      ));
+    },
+  }), { status: 200 });
+
+  const h = await host(t, [firstStatus, openStream], {
+    isSidebarOpen: t.mock.fn(() => new Promise(() => {})),
+  });
+  await settle();
+
+  const menu = h.commands.get(h.buttons[0].command);
+  const t0 = Date.now();
+  h.chooseWindow.mock.mockImplementationOnce(async () => null);
+  await menu();
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 180, `Expected 0ms bridge sidebarActive read, took ${elapsed}ms`);
+  assert.equal(h.chooseWindow.mock.calls[0].arguments[0].sidebarOpen, true);
+  assert.equal(h.isSidebarOpen.mock.callCount(), 0);
+
+  // Even after clicking Sidebar manually, an SSE sidebar false event clears the checkmark
+  h.chooseWindow.mock.mockImplementationOnce(async () => 'sidebar');
+  await menu();
+  streamCtrl.enqueue(new TextEncoder().encode(
+    `event: sidebar\ndata: ${JSON.stringify({ active: false })}\n\n`
+  ));
+  await settle();
+
+  h.chooseWindow.mock.mockImplementationOnce(async () => null);
+  await menu();
+  assert.equal(h.chooseWindow.mock.calls[2].arguments[0].sidebarOpen, false);
+
+  // And SSE sidebar true restores it immediately
+  streamCtrl.enqueue(new TextEncoder().encode(
+    `event: sidebar\ndata: ${JSON.stringify({ active: true })}\n\n`
+  ));
+  await settle();
+
+  h.chooseWindow.mock.mockImplementationOnce(async () => null);
+  await menu();
+  assert.equal(h.chooseWindow.mock.calls[3].arguments[0].sidebarOpen, true);
+  assert.equal(h.isSidebarOpen.mock.callCount(), 0);
+});
+
+test('autoOpenBlankBrowser fills blank workspace on sidebarActive drop and respects guards and toggle reset', async t => {
+  let streamCtrl;
+  const firstStatus = Response.json({
+    ok: true,
+    bootId: 'boot-autofill',
+    sidebarActive: true,
+    lastNotify: null,
+    shared: { 'routing.status': { active: 0 } },
+  });
+  const openStream = new Response(new ReadableStream({
+    start(ctrl) {
+      streamCtrl = ctrl;
+      ctrl.enqueue(new TextEncoder().encode(
+        `event: init\ndata: ${JSON.stringify({ ok: true, bootId: 'boot-autofill', sidebarActive: true, shared: { 'routing.status': { active: 0 } } })}\n\n`
+      ));
+    },
+  }), { status: 200 });
+
+  const fillCalls = [];
+  const fillBlankBrowserDock = t.mock.fn(async (_url, opts) => {
+    fillCalls.push({ attemptedSnapshot: new Set(opts?.attemptedKeys || []) });
+    if (opts?.attemptedKeys?.has('herdr:~/CodeX')) {
+      return { navigated: false, reason: 'already_attempted', workspaceKey: 'herdr:~/CodeX' };
+    }
+    return { navigated: true, workspaceKey: 'herdr:~/CodeX', ref: 'e639' };
+  });
+
+  const h = await host(t, [firstStatus, openStream], { fillBlankBrowserDock });
+  await settle();
+  assert.equal(h.interval.mock.callCount(), 2);
+
+  // While sidebarActive is true, watcher tick skips without calling fillBlankBrowserDock
+  const watchTick = h.interval.mock.calls[1].arguments[0];
+  await watchTick();
+  assert.equal(fillBlankBrowserDock.mock.callCount(), 0);
+
+  // Dropping sidebarActive true -> false schedules debounced auto-fill (~300ms)
+  streamCtrl.enqueue(new TextEncoder().encode(
+    `event: sidebar\ndata: ${JSON.stringify({ active: false })}\n\n`
+  ));
+  await delay(360);
+  assert.equal(fillBlankBrowserDock.mock.callCount(), 1);
+
+  // Next watcher tick passes attemptedKeys containing herdr:~/CodeX so it will not loop
+  await watchTick();
+  assert.equal(fillBlankBrowserDock.mock.callCount(), 2);
+  assert.equal(fillCalls[1].attemptedSnapshot.has('herdr:~/CodeX'), true);
+
+  // Disabling autoOpenBlankBrowser stops watcher & thread.activated triggers
+  await h.updateSetting('almaMagpie.autoOpenBlankBrowser', false);
+  h.emitEvent('thread.activated', { threadId: 't2' });
+  await delay(360);
+  await watchTick();
+  assert.equal(fillBlankBrowserDock.mock.callCount(), 2);
+
+  // Re-enabling clears attemptedKeys and schedules a fresh check
+  await h.updateSetting('almaMagpie.autoOpenBlankBrowser', true);
+  await delay(360);
+  assert.equal(fillBlankBrowserDock.mock.callCount(), 3);
+  assert.equal(fillCalls[2].attemptedSnapshot.size, 0);
 });

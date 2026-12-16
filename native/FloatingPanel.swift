@@ -356,6 +356,7 @@ private final class PanelDelegate: NSObject, NSApplicationDelegate, NSWindowDele
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .default()
             config.userContentController.add(self, name: "magpieTheme")
+            config.userContentController.add(self, name: "magpieOpenUrl")
             let webView = WKWebView(frame: .zero, configuration: config)
             webView.navigationDelegate = self
 
@@ -452,6 +453,15 @@ private final class PanelDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "magpieOpenUrl" {
+            guard let payload = message.body as? [String: Any],
+                  let rawUrl = payload["url"] as? String,
+                  let url = URL(string: rawUrl),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return }
+            NSWorkspace.shared.open(url)
+            return
+        }
         guard message.name == "magpieTheme",
               let payload = message.body as? [String: Any] else { return }
         let mode = payload["mode"] as? String
@@ -498,6 +508,7 @@ private final class PanelDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     func windowWillClose(_ notification: Notification) {
         savePanelFrame()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "magpieTheme")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "magpieOpenUrl")
         NSApp.terminate(nil)
     }
 }

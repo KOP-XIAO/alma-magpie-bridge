@@ -3,7 +3,7 @@
 // in Alma's Status Bar over SSE (with polling fallback), opens Alma's docked
 // Browser or the independent floating window, and supports one-click updates.
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -152,6 +152,7 @@ async function fetchRemoteManifest({ signal } = {}) {
 
 async function pickActionWithQuickPick(ui, {
   signal,
+  sidebarOpen = false,
   floatingOpen = false,
   bridgeOffline = false,
   serviceEnabled = false,
@@ -169,14 +170,14 @@ async function pickActionWithQuickPick(ui, {
   }
   const items = [
     {
-      label: "Open Sidebar",
-      description: "Docked in Alma Browser",
+      label: "Sidebar",
+      description: sidebarOpen ? "✓ Active · Docked in Alma Browser" : "Docked in Alma Browser",
       detail: "Open or focus Magpie routing dashboard inside the workspace Browser panel",
       value: "sidebar",
     },
     {
-      label: floatingOpen ? "Focus Floating Window" : "Open Floating Window",
-      description: floatingOpen ? "Active · Always-on-top panel" : "Always-on-top panel",
+      label: "Floating Window",
+      description: floatingOpen ? "✓ Active · Always-on-top panel" : "Always-on-top panel",
       detail: "Open the independent non-activating macOS window above Alma",
       value: "floating",
     },
@@ -198,10 +199,10 @@ async function pickActionWithQuickPick(ui, {
     );
   }
   items.push({
-    label: "Open Demo Window",
-    description: "Offline sample data",
-    detail: "Preview the routing dashboard with demo fixtures",
-    value: "demo-floating",
+    label: "Open Magpie",
+    description: "Launch Magpie desktop panel",
+    detail: "Open the native Magpie app window to manage models, providers, and quotas",
+    value: "open-magpie",
   });
   if (process.platform === "darwin") {
     items.push({
@@ -249,6 +250,7 @@ async function pickActionWithQuickPick(ui, {
 }
 
 export function buildPopoverItems({
+  sidebarOpen = false,
   floatingOpen = false,
   bridgeOffline = false,
   serviceEnabled = false,
@@ -265,14 +267,16 @@ export function buildPopoverItems({
     {
       title: "Sidebar",
       value: "sidebar",
-      symbol: "sidebar.left",
+      symbol: "sidebar.right",
+      checked: Boolean(sidebarOpen),
     },
     ...(floatingOpen
       ? [
           {
-            title: "Focus Floating Window",
+            title: "Floating Window",
             value: "floating",
             symbol: "macwindow.on.rectangle",
+            checked: true,
           },
           {
             title: "Close Floating Window",
@@ -290,12 +294,13 @@ export function buildPopoverItems({
             title: "Floating Window",
             value: "floating",
             symbol: "macwindow.on.rectangle",
+            checked: false,
           },
         ]),
     {
-      title: "Demo Window",
-      value: "demo-floating",
-      symbol: "sparkles",
+      title: "Open Magpie",
+      value: "open-magpie",
+      symbol: "arrow.up.forward.app",
     },
     { kind: "separator" },
     {
@@ -349,8 +354,57 @@ async function defaultFloatingRunning() {
   return isFloatingPanelRunning();
 }
 
+async function defaultSidebarOpen(url) {
+  const { isSidebarOpen } = await importVersioned("./open-preview.mjs");
+  return isSidebarOpen(url);
+}
+
+async function defaultFillBlankBrowserDock(url, options) {
+  const { fillBlankBrowserDock } = await importVersioned("./open-preview.mjs");
+  return fillBlankBrowserDock(url, options);
+}
+
+async function defaultOpenMagpiePanel() {
+  const hostGuard = await importVersioned("../src/host-guard.mjs");
+  const bin = hostGuard?.resolveMagpieBinary?.() || "magpie";
+  const envPath = [
+    join(homedir(), ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    process.env.PATH || "/usr/bin:/bin",
+  ].join(":");
+  await new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const child = spawn(bin, [], {
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env, PATH: envPath },
+    });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.unref(); } catch { /* ignore */ }
+      resolvePromise();
+    }, 2000);
+    timer.unref?.();
+    child.once("spawn", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.unref(); } catch { /* ignore */ }
+      resolvePromise();
+    });
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(err);
+    });
+  });
+}
+
 export async function activate(context, chooseWindow, services = {}) {
-  const { ui, commands, settings, logger } = context;
+  const { ui, commands, settings, logger, events } = context;
   const pickPopover = services.pickActionWithPopover ?? defaultPickPopover;
   const pickAction = chooseWindow ?? (async (opts) => {
     const canTryPopover = process.platform === "darwin" || typeof services.pickActionWithPopover === "function";
@@ -372,10 +426,18 @@ export async function activate(context, chooseWindow, services = {}) {
   const { pluginRoot } = resolveManifestLocation();
   const openImpl = services.openPreview ?? defaultOpenPreview;
   const checkFloatingRunning = services.isFloatingPanelRunning ?? defaultFloatingRunning;
+  const checkSidebarOpen = services.isSidebarOpen ?? (services.manageBridge === false ? (async () => false) : defaultSidebarOpen);
+  const fillBlankImpl = services.fillBlankBrowserDock ?? defaultFillBlankBrowserDock;
+  const openMagpieImpl = services.openMagpiePanel ?? defaultOpenMagpiePanel;
   const resolveModVersion = services.readModVersion ?? readModVersion;
   const runCmd = services.exec ?? ((bin, args, opts) => exec(bin, args, opts));
 
   const isCompactStatusBar = () => Boolean(settings.get("almaMagpie.compactStatusBar", false));
+  const isAutoOpenBlankBrowserEnabled = () => Boolean(settings.get("almaMagpie.autoOpenBlankBrowser", true));
+  const autoFillEnabledForEnv = services.autoFillBlankBrowser !== false && (
+    (process.platform === "darwin" && services.manageBridge !== false) ||
+    typeof services.fillBlankBrowserDock === "function"
+  );
   const statusItem = ui.createStatusBarItem({
     id: "alma-magpie-status",
     alignment: "left",
@@ -397,6 +459,7 @@ export async function activate(context, chooseWindow, services = {}) {
   let lastNotifyTs = -Infinity;
   let lastNotifyKey;
   let latestData = null;
+  let lastSidebarOpen = false;
   let lastFloatingOpen = false;
   let availableUpdate = null;
 
@@ -408,6 +471,13 @@ export async function activate(context, chooseWindow, services = {}) {
   let sseRetryTimer = null;
   let updateBootTimer = null;
   let updateIntervalTimer = null;
+  const autoFilledWorkspaces = new Set();
+  const autoFillFailCounts = new Map();
+  let autoFillInFlight = false;
+  let autoFillBackoffUntil = 0;
+  let autoFillDebounceTimer = null;
+  let autoFillTimer = null;
+  let manualOpening = false;
 
   const getBridgeUrl = () => {
     const raw = settings.get("almaMagpie.bridgeUrl", DEFAULT_BRIDGE_URL);
@@ -665,6 +735,7 @@ export async function activate(context, chooseWindow, services = {}) {
       try { payload = JSON.parse(rawData); } catch { return; }
     }
     if (eventName === "init") {
+      const prevSidebarActive = latestData?.sidebarActive;
       const nextBoot = String(payload.bootId || "");
       const isInitialOrRestart = !sseBootId || (nextBoot && nextBoot !== sseBootId);
       if (nextBoot) sseBootId = nextBoot;
@@ -673,10 +744,19 @@ export async function activate(context, chooseWindow, services = {}) {
       latestData = {
         ok: Boolean(payload.ok),
         bootId: payload.bootId,
+        modDir: payload.modDir,
+        modVersion: payload.modVersion,
+        ...(typeof payload.sidebarActive === "boolean" ? { sidebarActive: payload.sidebarActive } : {}),
         shared: payload.shared || {},
         lastNotify: payload.lastNotify ?? null,
       };
+      if (typeof payload.sidebarActive === "boolean") {
+        lastSidebarOpen = payload.sidebarActive;
+      }
       renderStatus(latestData);
+      if (prevSidebarActive === true && payload.sidebarActive === false) {
+        scheduleAutoFillBlankBrowser(300);
+      }
       try { await observeNotification(latestData, url, { baseline: isInitialOrRestart }); }
       catch (err) { logger.warn(`Failed to initialize Magpie notifications: ${err.message}`); }
     } else if (eventName === "shared" && payload?.key) {
@@ -686,6 +766,17 @@ export async function activate(context, chooseWindow, services = {}) {
         shared: { ...(latestData?.shared || {}), [payload.key]: payload.value ?? null },
       };
       renderStatus(latestData);
+    } else if (eventName === "sidebar" && typeof payload?.active === "boolean") {
+      const prevSidebarActive = latestData?.sidebarActive;
+      latestData = {
+        ...(latestData || {}),
+        ok: true,
+        sidebarActive: payload.active,
+      };
+      lastSidebarOpen = payload.active;
+      if (prevSidebarActive === true && payload.active === false) {
+        scheduleAutoFillBlankBrowser(300);
+      }
     } else if (eventName === "notify") {
       try { await observeNotification(payload, url); }
       catch (err) { logger.warn(`Failed to show Magpie notification: ${err.message}`); }
@@ -775,8 +866,17 @@ export async function activate(context, chooseWindow, services = {}) {
         if (response.ok) data = await response.json();
       } catch { /* A failed poll leaves the notification cursor intact. */ }
       if (disposed || url !== getBridgeUrl()) return;
+      const prevSidebarActive = latestData?.sidebarActive;
       latestData = data || null;
+      if (typeof data?.sidebarActive === "boolean") {
+        lastSidebarOpen = data.sidebarActive;
+      } else if (!data?.ok) {
+        lastSidebarOpen = false;
+      }
       renderStatus(data);
+      if (prevSidebarActive === true && data?.sidebarActive === false) {
+        scheduleAutoFillBlankBrowser(300);
+      }
       if (data?.ok) {
         try { await observeNotification(data, url); }
         catch (err) { logger.warn(`Failed to show Magpie notification: ${err.message}`); }
@@ -786,19 +886,76 @@ export async function activate(context, chooseWindow, services = {}) {
     return pendingPoll;
   };
 
+  const runAutoFillBlankBrowser = async () => {
+    if (
+      !autoFillEnabledForEnv ||
+      disposed ||
+      autoFillInFlight ||
+      choosingWindow ||
+      manualOpening ||
+      !isAutoOpenBlankBrowserEnabled() ||
+      !latestData?.ok ||
+      latestData?.sidebarActive === true ||
+      Date.now() < autoFillBackoffUntil
+    ) {
+      return;
+    }
+    autoFillInFlight = true;
+    try {
+      const blockedKeys = new Set(autoFilledWorkspaces);
+      for (const [key, count] of autoFillFailCounts.entries()) {
+        if (count >= 2) blockedKeys.add(key);
+      }
+      const res = await fillBlankImpl(getBridgeUrl(), {
+        almaApiUrl: getAlmaApiBase(),
+        attemptedKeys: blockedKeys,
+      });
+      if (res?.reason === "app_missing") {
+        autoFillBackoffUntil = Date.now() + 10_000;
+      } else if (res?.navigated && res.workspaceKey) {
+        autoFilledWorkspaces.add(res.workspaceKey);
+        autoFillFailCounts.delete(res.workspaceKey);
+      }
+    } catch (err) {
+      const wsKey = String(err?.workspaceKey || "__last__");
+      autoFillFailCounts.set(wsKey, (autoFillFailCounts.get(wsKey) || 0) + 1);
+      if ((autoFillFailCounts.get(wsKey) || 0) >= 2) {
+        autoFillBackoffUntil = Date.now() + 10_000;
+      }
+      logger?.warn?.(`Auto-open blank Browser check failed: ${err?.message || err}`);
+    } finally {
+      autoFillInFlight = false;
+    }
+  };
+
+  function scheduleAutoFillBlankBrowser(delayMs = 300) {
+    if (!autoFillEnabledForEnv || disposed || !isAutoOpenBlankBrowserEnabled()) return;
+    if (autoFillDebounceTimer) clearTimeout(autoFillDebounceTimer);
+    autoFillDebounceTimer = setTimeout(() => {
+      autoFillDebounceTimer = null;
+      runAutoFillBlankBrowser().catch(() => {});
+    }, Math.max(0, Number(delayMs) || 0));
+    autoFillDebounceTimer.unref?.();
+  }
+
   const open = async (options = {}) => {
+    manualOpening = true;
     try {
       await ensureBridgeRuntime();
       if (disposed) return;
       const hint = await openImpl(getBridgeUrl(), options);
       if (options.pip) {
         lastFloatingOpen = options.action !== "close";
+      } else if (!hint) {
+        lastSidebarOpen = true;
       }
       if (hint && !disposed) ui.showNotification(hint, { type: "info" });
     } catch (err) {
       if (disposed) return;
       logger.warn(`Failed to open Alma Magpie Bridge: ${err.message}`);
       ui.showWarning(`Could not open Magpie in Alma: ${err.message}`);
+    } finally {
+      manualOpening = false;
     }
   };
 
@@ -1074,6 +1231,17 @@ export async function activate(context, chooseWindow, services = {}) {
     }
   };
 
+  const openMagpiePanel = async () => {
+    try {
+      await openMagpieImpl();
+    } catch (err) {
+      if (!disposed) {
+        logger.warn(`Failed to open Magpie panel: ${err?.message || err}`);
+        ui.showWarning(`Could not open Magpie: ${err?.message || err}`);
+      }
+    }
+  };
+
   const openDisp = commands.register("almaMagpie.open", {
     title: "Alma Magpie Bridge: Open Sidebar", handler: () => open(),
   });
@@ -1082,6 +1250,9 @@ export async function activate(context, chooseWindow, services = {}) {
   });
   const resetFrameDisp = commands.register("almaMagpie.resetFloatingFrame", {
     title: "Alma Magpie Bridge: Reset Floating Window Position", handler: () => open({ pip: true, resetFrame: true }),
+  });
+  const openMagpieDisp = commands.register("almaMagpie.openMagpie", {
+    title: "Alma Magpie Bridge: Open Magpie", handler: () => openMagpiePanel(),
   });
   const updateDisp = commands.register("almaMagpie.checkUpdates", {
     title: "Alma Magpie Bridge: Check for Updates", handler: () => checkForUpdates(),
@@ -1093,18 +1264,15 @@ export async function activate(context, chooseWindow, services = {}) {
     title: "Alma Magpie Bridge: Toggle Standalone Background Service", handler: () => toggleBackgroundService(),
   });
 
-  const probeFloatingWithTimeout = async (timeoutMs = 60) => {
+  const probeWithTimeout = async (probeFn, getCached, setCached, timeoutMs) => {
     let probeTimer;
     try {
       const probe = Promise.resolve()
-        .then(() => checkFloatingRunning())
-        .then((val) => {
-          lastFloatingOpen = Boolean(val);
-          return lastFloatingOpen;
-        })
-        .catch(() => lastFloatingOpen);
-      const fallback = new Promise((resolve) => {
-        probeTimer = setTimeout(() => resolve(lastFloatingOpen), timeoutMs);
+        .then(() => probeFn())
+        .then((val) => setCached(Boolean(val)))
+        .catch(() => getCached());
+      const fallback = new Promise((resolveFallback) => {
+        probeTimer = setTimeout(() => resolveFallback(getCached()), timeoutMs);
         probeTimer.unref?.();
       });
       return await Promise.race([probe, fallback]);
@@ -1118,7 +1286,23 @@ export async function activate(context, chooseWindow, services = {}) {
     if (disposed || choosingWindow) return;
     choosingWindow = true;
     try {
-      const floatingOpen = await probeFloatingWithTimeout(60);
+      const hasBridgeSidebarState = typeof latestData?.sidebarActive === "boolean";
+      const [floatingOpen, sidebarOpen] = await Promise.all([
+        probeWithTimeout(
+          () => checkFloatingRunning(),
+          () => lastFloatingOpen,
+          (v) => { lastFloatingOpen = v; return lastFloatingOpen; },
+          120
+        ),
+        hasBridgeSidebarState
+          ? Promise.resolve((lastSidebarOpen = latestData.sidebarActive))
+          : probeWithTimeout(
+              () => checkSidebarOpen(getBridgeUrl()),
+              () => lastSidebarOpen,
+              (v) => { lastSidebarOpen = v; return lastSidebarOpen; },
+              250
+            ),
+      ]);
       const bridgeOffline = !latestData?.ok;
       let serviceEnabled = Boolean(settings.get("almaMagpie.keepBridgeRunning", false));
       if (process.platform === "darwin" && services.manageBridge !== false) {
@@ -1131,6 +1315,7 @@ export async function activate(context, chooseWindow, services = {}) {
       const modVersion = resolveModVersion(latestData?.modDir) || latestData?.modVersion || "";
       const picked = await pickAction({
         signal: lifetime.signal,
+        sidebarOpen,
         floatingOpen,
         bridgeOffline,
         serviceEnabled,
@@ -1143,7 +1328,7 @@ export async function activate(context, chooseWindow, services = {}) {
       else if (picked === "floating") await open({ pip: true });
       else if (picked === "close-floating") await open({ pip: true, action: "close" });
       else if (picked === "reset-floating") await open({ pip: true, resetFrame: true });
-      else if (picked === "demo-floating") await open({ pip: true, demo: true });
+      else if (picked === "open-magpie") await openMagpiePanel();
       else if (picked === "toggle-service") await toggleBackgroundService();
       else if (picked === "start-bridge") await startBridgeService();
       else if (picked === "check-updates") await checkForUpdates();
@@ -1171,6 +1356,14 @@ export async function activate(context, chooseWindow, services = {}) {
       if (key === "almaMagpie.keepBridgeRunning" || key === "almaMagpie.bridgeUrl") {
         ensureBridgeRuntime().then(() => pollOnce()).catch(() => {});
       }
+      if (key === "almaMagpie.autoOpenBlankBrowser" || key === "almaMagpie.bridgeUrl") {
+        autoFilledWorkspaces.clear();
+        autoFillFailCounts.clear();
+        autoFillBackoffUntil = 0;
+        if (isAutoOpenBlankBrowserEnabled()) {
+          scheduleAutoFillBlankBrowser(300);
+        }
+      }
       if (
         process.platform === "darwin" &&
         services.manageBridge !== false &&
@@ -1185,9 +1378,21 @@ export async function activate(context, chooseWindow, services = {}) {
     })
     : null;
 
+  const threadActivatedDisp = autoFillEnabledForEnv && typeof events?.on === "function"
+    ? events.on("thread.activated", () => {
+        scheduleAutoFillBlankBrowser(300);
+      })
+    : null;
+
   await ensureBridgeRuntime();
   pollOnce();
   const timer = setInterval(pollOnce, 3000);
+  if (autoFillEnabledForEnv) {
+    autoFillTimer = setInterval(() => {
+      runAutoFillBlankBrowser().catch(() => {});
+    }, 2500);
+    autoFillTimer?.unref?.();
+  }
   if (services.manageBridge !== false && services.backgroundUpdateCheck !== false) {
     updateBootTimer = setTimeout(() => {
       updateBootTimer = null;
@@ -1218,14 +1423,18 @@ export async function activate(context, chooseWindow, services = {}) {
       if (disposed) return;
       disposed = true;
       clearInterval(timer);
+      if (autoFillTimer) clearInterval(autoFillTimer);
+      if (autoFillDebounceTimer) clearTimeout(autoFillDebounceTimer);
       if (updateBootTimer) clearTimeout(updateBootTimer);
       if (updateIntervalTimer) clearInterval(updateIntervalTimer);
       stopSse();
       lifetime.abort();
+      threadActivatedDisp?.dispose?.();
       settingsDisp?.dispose?.();
       openDisp.dispose();
       pipDisp.dispose();
       resetFrameDisp.dispose();
+      openMagpieDisp.dispose();
       updateDisp.dispose();
       syncDisp.dispose();
       toggleBgDisp.dispose();

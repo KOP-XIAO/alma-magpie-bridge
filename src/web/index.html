@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Magpie · Alma Bridge</title>
   <style>
+    @font-face {
+      font-family: "JetBrains Mono";
+      src: url("/fonts/JetBrainsMono.ttf") format("truetype");
+      font-weight: 100 800;
+      font-style: normal;
+      font-display: block;
+    }
+
     *, *::before, *::after {
       box-sizing: border-box;
     }
@@ -33,8 +41,9 @@
       flex-shrink: 0;
     }
 
-    #refresh-all {
-      margin-right: 44px;
+    /* Reserve right-edge space in the footer for the fixed #alma-theme-pill */
+    #toggle-alerts {
+      margin-right: 46px;
     }
 
     #magpie-viewport {
@@ -77,6 +86,7 @@
     [data-magpie-role="req-time"] {
       flex: 0 0 auto !important;
       white-space: nowrap;
+      font-variant-numeric: tabular-nums;
     }
 
     #quota-body {
@@ -85,14 +95,62 @@
 
     .gpui-scrollbar { pointer-events: none; }
 
+    /* Clutter-free stage account corner plan pip stays click-through and compact */
+    #stage [id^="acct-plan-"] {
+      pointer-events: none;
+      line-height: 1 !important;
+      z-index: 4;
+    }
+
     #quota-summary-clip {
       overflow-x: auto !important;
       scrollbar-width: thin;
     }
 
-    /* The mod supplies a richer, read-only hover card for quota chips. */
-    #quota-hover-card { pointer-events: none; }
-    #magpie-viewport:has(#quota-hover-card) #gpui-tooltip { visibility: hidden; }
+    /* Read-only hover detail cards: keep pointer-transparent and suppress native tooltips. */
+    #quota-hover-card,
+    #agent-hover-card,
+    #acct-hover-card {
+      pointer-events: none;
+      z-index: 60;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    }
+    #magpie-viewport:has(#quota-hover-card, #agent-hover-card, #acct-hover-card, #brand-notes-card) #gpui-tooltip {
+      visibility: hidden;
+    }
+
+    /* Progressive brand header hover zone & interactive release-notes card. */
+    #brand-zone,
+    #brand-version-slot {
+      z-index: 70;
+    }
+    #brand-version {
+      background: var(--alma-surface, transparent);
+    }
+    #brand-notes-zone {
+      z-index: 80;
+    }
+    #brand-notes-card {
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+    }
+    #popover-backdrop {
+      z-index: 90;
+    }
+    #agent-menu-popover,
+    #gateway-menu-popover,
+    #profile-menu-popover,
+    #usage-popover {
+      z-index: 95;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+    }
+    input[data-kind="input"] {
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    input[data-kind="input"]::placeholder {
+      color: var(--alma-muted, rgba(147, 157, 172, 0.72));
+      opacity: 1;
+    }
 
     @container (max-width: 340px) {
       [id^="quota-prov-hdr-"],
@@ -227,22 +285,28 @@
 
     #alma-theme-pill {
       position: fixed;
-      right: 11px;
-      bottom: 7px;
-      z-index: 9000;
-      font-size: 11px;
-      line-height: 1.2;
-      padding: 2px 6px;
+      right: 12px;
+      bottom: 6px;
+      z-index: 50;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 40px;
+      font-family: inherit;
+      font-size: 9.5px;
+      font-weight: 500;
+      line-height: 1.28;
+      padding: 1px 6px;
       border-radius: 4px;
-      border: 1px solid rgba(128, 128, 128, 0.25);
-      background: rgba(128, 128, 128, 0.08);
-      color: rgba(130, 140, 155, 0.9);
+      border: 1px solid var(--alma-border, rgba(128, 128, 128, 0.28));
+      background: var(--alma-canvas, rgba(128, 128, 128, 0.08));
+      color: var(--alma-muted, rgba(130, 140, 155, 0.9));
       cursor: pointer;
-      opacity: 0.78;
-      transition: opacity 120ms ease;
+      transition: background-color 120ms ease, color 120ms ease;
     }
     #alma-theme-pill:hover {
-      opacity: 1;
+      background: var(--alma-hover, rgba(128, 128, 128, 0.16));
+      color: var(--alma-foreground, inherit);
     }
   </style>
 </head>

@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { resolveModLocation } from "./host-guard.mjs";
+const { resolveModLocation } = await (async () => {
+  const target = new URL("./host-guard.mjs", import.meta.url);
+  let mtime = "0";
+  try { mtime = String(Math.round(fs.statSync(target).mtimeMs)); } catch { /* ignore */ }
+  return import(`${target.href}?v=${encodeURIComponent(mtime)}`);
+})();
 
 const execFileAsync = promisify(execFile);
 

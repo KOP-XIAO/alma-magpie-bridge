@@ -12,6 +12,7 @@ import {
   rewriteModImports,
   validateExecRequest,
   validateReadFilePath,
+  validateWriteFilePath,
 } from "../src/host-guard.mjs";
 import { createBridgeServer } from "../src/server.mjs";
 import { getLaunchAgentInfoAsync, resolveNodeBinary, resolveNodeBinaryAsync } from "../src/service-manager.mjs";
@@ -26,27 +27,103 @@ test("rewriteModImports transforms real mods/routing/main.js host imports cleanl
   assert.match(out, /from "\/shim\/gpui-base\.mjs"/);
   assert.match(out, /from "\/shim\/herdr\.mjs"/);
   assert.equal(/from\s+["'](gpui-kit|gpui-base|herdr)["']/.test(out), false);
+
+  const modularEntry = [
+    'import { View, div } from "gpui-kit";',
+    'import { theme, props } from "herdr";',
+    'import {',
+    '  DEFAULT_BASE_URL,',
+    '  rgba,',
+    '} from "./utils.js";',
+    'export default class Routing extends View {}',
+  ].join("\n");
+  const rewrittenEntry = rewriteModImports(modularEntry, { relPath: "main.js", isEntry: true });
+  assert.match(rewrittenEntry, /from "\/mod\/utils\.js"/);
+
+  const siblingMod = 'import { InputState } from "gpui-base";\nimport { rgba } from "./utils.js";\nexport const x = 1;';
+  const rewrittenSibling = rewriteModImports(siblingMod, { relPath: "gateway.js", isEntry: false });
+  assert.match(rewrittenSibling, /from "\/shim\/gpui-base\.mjs"/);
+  assert.match(rewrittenSibling, /from "\/mod\/utils\.js"/);
+
+  assert.throws(
+    () => rewriteModImports('import { x } from "../outside.js";', { relPath: "gateway.js", isEntry: false }),
+    /Unsupported host import/
+  );
 });
 
-test("validateReadFilePath scopes reads to modDir and blocks directory traversal", (t) => {
+test("validateReadFilePath and validateWriteFilePath scope access to modDir and config.json", (t) => {
   const modDir = createTestModDir(t);
   const home = path.dirname(path.dirname(modDir));
   assert.equal(validateReadFilePath(`${home}/mods/routing/demo.json`, modDir, home), path.resolve(modDir, "demo.json"));
   assert.equal(validateReadFilePath(`/virtual-home/mods/routing/config.json`, modDir, "/virtual-home"), path.resolve(modDir, "config.json"));
   assert.throws(() => validateReadFilePath(`${modDir}/../outside.txt`, modDir, home), /Access denied/);
   assert.throws(() => validateReadFilePath("/etc/passwd", modDir, home), /Access denied/);
+
+  assert.equal(validateWriteFilePath(`${home}/mods/routing/config.json`, modDir, home), path.resolve(modDir, "config.json"));
+  assert.equal(validateWriteFilePath(`${home}/mods/routing/config.json.bak`, modDir, home), path.resolve(modDir, "config.json.bak"));
+  assert.equal(validateWriteFilePath(`${home}/mods/routing/.gw-auth.curl`, modDir, home), path.resolve(modDir, ".gw-auth.curl"));
+  assert.equal(validateWriteFilePath(`${home}/mods/routing/.gw-auth-url-1.curl`, modDir, home), path.resolve(modDir, ".gw-auth-url-1.curl"));
+  assert.throws(() => validateWriteFilePath(`${home}/mods/routing/main.js`, modDir, home), /Access denied/);
+  assert.throws(() => validateWriteFilePath(`${home}/mods/routing/sub/config.json`, modDir, home), /Access denied/);
+  assert.throws(() => validateWriteFilePath(`${home}/mods/routing/sub/.gw-auth-url-1.curl`, modDir, home), /Access denied/);
+  assert.throws(() => validateWriteFilePath(`${home}/mods/routing/../.gw-auth-url-1.curl`, modDir, home), /Access denied/);
 });
 
-test("validateExecRequest allows expected curl/magpie calls and blocks injection", () => {
-  const traceCurl = validateExecRequest("curl", ["-sS", "--max-time", "35", "http://127.0.0.1:3425/v1/magpie/trace?after=0"]);
+test("validateExecRequest allows expected curl/magpie calls and blocks injection", (t) => {
+  const modDir = createTestModDir(t);
+  const home = path.dirname(path.dirname(modDir));
+  const traceCurl = validateExecRequest("curl", [
+    "-g", "--proto", "=http,https", "-sS", "--max-time", "35",
+    "-w", "\n__HM_HTTP_STATUS__:%{http_code}", "--",
+    "http://127.0.0.1:3425/v1/magpie/trace?after=0",
+  ]);
   assert.equal(traceCurl.kind, "spawn");
   assert.equal(traceCurl.bin, "curl");
 
+  const refreshPost = validateExecRequest("curl", [
+    "-g", "--proto", "=http,https", "-sS",
+    "-K", "/virtual-home/mods/routing/.gw-auth-url-1.curl",
+    "-X", "POST", "--request=GET", "--max-time", "20", "--",
+    "https://gw.example.com/v1/magpie/quotas/refresh",
+  ], {}, { modDir, appHome: "/virtual-home" });
+  assert.equal(refreshPost.kind, "spawn");
+  assert.equal(
+    refreshPost.args[refreshPost.args.indexOf("-K") + 1],
+    path.resolve(modDir, ".gw-auth-url-1.curl"),
+  );
+
+  const eqConfig = validateExecRequest("curl", [
+    `--config=${home}/mods/routing/.gw-auth.curl`,
+    "https://gw.example.com/v1/magpie/trace?after=0",
+  ], {}, { modDir, appHome: home });
+  assert.equal(eqConfig.kind, "spawn");
+  assert.equal(eqConfig.args[0], `--config=${path.resolve(modDir, ".gw-auth.curl")}`);
+
+  assert.equal(validateExecRequest("curl", ["-X", "DELETE", "https://example.com"]).kind, "blocked");
+  assert.equal(validateExecRequest("curl", ["--request=PUT", "https://example.com"]).kind, "blocked");
+  assert.equal(validateExecRequest("curl", ["-K", `${home}/mods/routing/.gw-auth-url-1.curl`, "https://example.com"]).kind, "blocked");
+  assert.equal(validateExecRequest("curl", ["-K", `${home}/mods/routing/config.json`, "https://example.com"], {}, { modDir, appHome: home }).kind, "blocked");
+  assert.equal(validateExecRequest("curl", ["-K", "-", "https://example.com"], {}, { modDir, appHome: home }).kind, "blocked");
+
   const ghCurl = validateExecRequest("curl", [
-    "-fsSLI", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}",
+    "-fsSLI", "--proto", "=https", "--proto-redir", "=https",
+    "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}", "--",
     "https://github.com/dorokuma/herdr-magpie/releases/latest",
   ]);
   assert.equal(ghCurl.kind, "spawn");
+
+  assert.equal(
+    validateExecRequest("curl", ["--proto", "=file", "http://127.0.0.1:3425/v1/magpie/trace"]).kind,
+    "blocked"
+  );
+  assert.equal(
+    validateExecRequest("curl", ["-w", "%output{/tmp/evil}ok", "http://127.0.0.1:3425/v1/magpie/trace"]).kind,
+    "blocked"
+  );
+  assert.equal(
+    validateExecRequest("curl", ["-sS", "http://127.0.0.1:3425/v1/magpie/trace"], { on: "remote-box" }).kind,
+    "blocked"
+  );
 
   const providersSh = validateExecRequest("sh", [
     "-c",
@@ -356,6 +433,50 @@ test("/api/readfile returns 404 ENOENT for missing config.json in live mode and 
     });
     assert.equal(demoRes.status, 200);
     assert.equal(JSON.parse((await demoRes.json()).content).demo, true);
+
+    // Sibling /mod/*.js serving + traversal guard
+    fs.writeFileSync(path.join(modDir, "utils.js"), 'import { div } from "gpui-kit";\nexport const VAL = 42;\n');
+    const utilRes = await fetch(`${base}/mod/utils.js`);
+    assert.equal(utilRes.status, 200);
+    assert.match(await utilRes.text(), /from "\/shim\/gpui-kit\.mjs"/);
+    const badMod = await fetch(`${base}/mod/..%2Fpackage.json`);
+    assert.equal(badMod.status, 403);
+
+    // /api/writefile CAS semantics on config.json and denial on non-config files
+    const cfgPath = path.join(modDir, "config.json");
+    const badWrite = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: path.join(modDir, "main.js"), content: "// evil", expected: null }),
+    });
+    assert.equal(badWrite.status, 403);
+
+    const createRes = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: cfgPath, content: '{"activeGateway":"local"}\n', expected: null }),
+    });
+    assert.equal(createRes.status, 200);
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), '{"activeGateway":"local"}\n');
+
+    const staleRes = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: cfgPath, content: '{"activeGateway":"x"}\n', expected: null }),
+    });
+    assert.equal(staleRes.status, 409);
+
+    const casUpdateRes = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({
+        path: cfgPath,
+        content: '{"activeGateway":"gw-1"}\n',
+        expected: '{"activeGateway":"local"}\n',
+      }),
+    });
+    assert.equal(casUpdateRes.status, 200);
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), '{"activeGateway":"gw-1"}\n');
   } finally {
     await bridge.close();
   }
@@ -568,5 +689,199 @@ test("/api/exec update_routing_mod delegates verified release update and reports
     assert.match(failBody.stderr, /checksum mismatch/);
   } finally {
     await bridge.close();
+  }
+});
+
+test("bridge server tracks sidebar client lifecycle via SSE and /api/client-state", async (t) => {
+  const modDir = createTestModDir(t);
+  const bridge = createBridgeServer({ port: 0, modDir, demo: true, statusProbe: false });
+  const addr = await bridge.listen();
+  const base = `http://${addr.host}:${addr.port}`;
+
+  const dec = new TextDecoder();
+  const openSse = async (query = "") => {
+    const ctrl = new AbortController();
+    const res = await fetch(`${base}/api/events${query}`, { signal: ctrl.signal });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    return {
+      ctrl,
+      reader,
+      async readUntil(pred) {
+        let buf = "";
+        for (let i = 0; i < 20; i += 1) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          if (pred(buf)) return buf;
+        }
+        assert.fail(`Timed out waiting for SSE chunk, saw: ${buf}`);
+      },
+      async close() {
+        ctrl.abort();
+        try { await reader.cancel(); } catch {}
+      },
+    };
+  };
+
+  const postClientState = (body, token = bridge.sessionToken) => fetch(`${base}/api/client-state`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { "X-Alma-Magpie-Token": token } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+
+  try {
+    const initialStatus = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(initialStatus.sidebarActive, false);
+
+    // Observer SSE client (plugin) starts with sidebarActive: false
+    const observer = await openSse();
+    t.after(() => observer.close());
+    const initChunk = await observer.readUntil((s) => s.includes("event: init"));
+    assert.match(initChunk, /"sidebarActive":false/);
+
+    // Token enforcement on /api/client-state
+    const unauth = await postClientState({ clientId: "s1", kind: "sidebar", visible: true }, "");
+    assert.equal(unauth.status, 403);
+
+    // Floating client must never flip sidebarActive to true
+    const floatingSse = await openSse("?kind=floating&clientId=f1&visible=1");
+    t.after(() => floatingSse.close());
+    await floatingSse.readUntil((s) => s.includes("event: init"));
+    assert.equal((await (await fetch(`${base}/api/status`)).json()).sidebarActive, false);
+
+    // Sidebar client connecting visibly flips sidebarActive -> true and broadcasts event: sidebar
+    const sidebar1 = await openSse("?kind=sidebar&clientId=s1&visible=1");
+    t.after(() => sidebar1.close());
+    await sidebar1.readUntil((s) => s.includes("event: init"));
+    const onChunk = await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":true'));
+    assert.match(onChunk, /"active":true/);
+    assert.equal((await (await fetch(`${base}/api/status`)).json()).sidebarActive, true);
+
+    // Toggling visibility false -> broadcasts active: false; back to true -> active: true
+    assert.equal((await (await postClientState({ clientId: "s1", kind: "sidebar", visible: false })).json()).sidebarActive, false);
+    await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":false'));
+    assert.equal((await (await postClientState({ clientId: "s1", kind: "sidebar", visible: true })).json()).sidebarActive, true);
+    await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":true'));
+
+    // Multi-client: s1 becomes hidden while s2 stays visible -> stays true until s2 closes
+    assert.equal((await (await postClientState({ clientId: "s1", kind: "sidebar", visible: false })).json()).sidebarActive, false);
+    await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":false'));
+
+    const sidebar2 = await openSse("?kind=sidebar&clientId=s2&visible=1");
+    t.after(() => sidebar2.close());
+    await sidebar2.readUntil((s) => s.includes("event: init"));
+    await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":true'));
+
+    await sidebar2.close();
+    await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":false'));
+    assert.equal((await (await fetch(`${base}/api/status`)).json()).sidebarActive, false);
+
+    // s1 becomes visible again, then disconnects -> drops immediately to false
+    assert.equal((await (await postClientState({ clientId: "s1", kind: "sidebar", visible: true })).json()).sidebarActive, true);
+    await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":true'));
+
+    await sidebar1.close();
+    await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":false'));
+    assert.equal((await (await fetch(`${base}/api/status`)).json()).sidebarActive, false);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("v0.17.0 parity: writefile enforces 0600 + CAS on .gw-auth files and probe falls back on 403 / skips aside windows", async (t) => {
+  const appHome = fs.mkdtempSync(path.join(os.tmpdir(), "alma-magpie-parity-"));
+  const modDir = path.join(appHome, "mods", "routing");
+  fs.mkdirSync(modDir, { recursive: true });
+  fs.writeFileSync(path.join(modDir, "main.js"), 'import { View } from "gpui-kit"; import { appHome } from "herdr"; export default class Routing extends View {}');
+  t.after(() => fs.rmSync(appHome, { recursive: true, force: true }));
+  let serveTrace = false;
+  const mockMagpie = http.createServer((req, res) => {
+    if (req.url?.startsWith("/v1/magpie/trace")) {
+      res.writeHead(serveTrace ? 200 : 403, { "Content-Type": "application/json" });
+      res.end(serveTrace ? JSON.stringify({ object: "trace", routes: [] }) : JSON.stringify({ error: "forbidden" }));
+      return;
+    }
+    if (req.url === "/v1/magpie/route-events/snapshot") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        cursor: "2",
+        routes: [
+          { id: "a1", done: true, status: 500 },
+          { id: "a2", done: false },
+        ],
+      }));
+      return;
+    }
+    if (req.url?.startsWith("/v1/magpie/quotas")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        object: "list",
+        data: [
+          {
+            id: "copilot-1",
+            windows: [
+              { name: "Chat requests", remaining: 0, aside: true },
+              { name: "Premium requests", remaining: 80 },
+            ],
+          },
+        ],
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockMagpie.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => mockMagpie.close(() => resolve())));
+  const mockAddr = mockMagpie.address();
+  const bridge = createBridgeServer({
+    port: 0,
+    modDir,
+    demo: false,
+    statusProbe: true,
+    magpieBaseUrl: `http://127.0.0.1:${mockAddr.port}`,
+    probeIntervalMs: 150,
+    quotaProbeIntervalMs: 300,
+  });
+  const addr = await bridge.listen();
+  const base = `http://${addr.host}:${addr.port}`;
+  try {
+    // 1. writefile writes .gw-auth-test.curl with mode 0o600 and enforces CAS
+    const authPath = `${appHome}/mods/routing/.gw-auth-test.curl`;
+    const w1 = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: authPath, content: 'header = "Authorization: Bearer tok1"\n', expected: null }),
+    });
+    assert.equal(w1.status, 200);
+    const st = fs.statSync(path.join(modDir, ".gw-auth-test.curl"));
+    assert.equal(st.mode & 0o777, 0o600, ".gw-auth file gets 0600 permissions");
+
+    const wConflict = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: authPath, content: "overwrite", expected: null }),
+    });
+    assert.equal(wConflict.status, 409);
+
+    // 2. probe fallback on trace 403 -> /v1/magpie/route-events/snapshot, skipping aside windows in lowQuota
+    let rs = null;
+    for (let i = 0; i < 60; i += 1) {
+      const s = await (await fetch(`${base}/api/status`)).json();
+      if (s.shared?.["routing.status"]?.offline === false) {
+        rs = s.shared["routing.status"];
+        break;
+      }
+      await delay(50);
+    }
+    assert.deepEqual(rs, { offline: false, active: 1, recentErr: true, lowQuota: false });
+  } finally {
+    await bridge.close();
+    serveTrace = false;
   }
 });

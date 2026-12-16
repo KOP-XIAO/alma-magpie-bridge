@@ -5,7 +5,15 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
+async function importLocalVersioned(relPath) {
+  const target = new URL(relPath, import.meta.url);
+  let mtime = "0";
+  try { mtime = String(Math.round(fs.statSync(target).mtimeMs)); } catch (_) { /* ignore */ }
+  return import(`${target.href}?v=${encodeURIComponent(mtime)}`);
+}
+
+const {
+  isGatewayAuthCurlFile,
   isLoopbackHostHeader,
   isLoopbackOrigin,
   resolveMagpieConfigPath,
@@ -13,8 +21,9 @@ import {
   rewriteModImports,
   validateExecRequest,
   validateReadFilePath,
-} from "./host-guard.mjs";
-import { syncRoutingMod } from "./mod-sync.mjs";
+  validateWriteFilePath,
+} = await importLocalVersioned("./host-guard.mjs");
+const { syncRoutingMod } = await importLocalVersioned("./mod-sync.mjs");
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(SRC_DIR, "web");
@@ -41,6 +50,8 @@ const MIME_TYPES = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".webp": "image/webp",
+  ".ttf": "font/ttf",
+  ".woff2": "font/woff2",
   ".txt": "text/plain; charset=utf-8",
 };
 
@@ -236,9 +247,14 @@ export function createBridgeServer(options = {}) {
 
   const shared = new Map();
   const sseClients = new Set();
+  const sidebarClientTtlMs = Math.max(1000, Number(options.sidebarClientTtlMs) || 30_000);
+  // Map<string, { visible: boolean, updatedAt: number, sockets: Set<http.ServerResponse> }>
+  const sidebarClients = new Map();
   const recentNotifies = [];
   const serverAbort = new AbortController();
   let notifySeq = 0;
+  let clientSeq = 0;
+  let lastBroadcastSidebarActive = false;
   let lastNotify = null;
   let watcher = null;
   let reloadTimer = null;
@@ -249,6 +265,21 @@ export function createBridgeServer(options = {}) {
   let lastQuotaProbeAt = 0;
   let cachedLowQuota = false;
 
+  const computeSidebarActive = () => {
+    const now = Date.now();
+    let active = false;
+    for (const [id, entry] of sidebarClients.entries()) {
+      if (entry.sockets.size === 0 && now - entry.updatedAt > sidebarClientTtlMs) {
+        sidebarClients.delete(id);
+        continue;
+      }
+      if (entry.visible === true && (entry.sockets.size > 0 || now - entry.updatedAt <= sidebarClientTtlMs)) {
+        active = true;
+      }
+    }
+    return active;
+  };
+
   const broadcastEvent = (event, data) => {
     const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const client of sseClients) {
@@ -258,6 +289,14 @@ export function createBridgeServer(options = {}) {
         sseClients.delete(client);
       }
     }
+  };
+
+  const syncSidebarActive = () => {
+    const next = computeSidebarActive();
+    if (next === lastBroadcastSidebarActive) return next;
+    lastBroadcastSidebarActive = next;
+    broadcastEvent("sidebar", { active: next });
+    return next;
   };
 
   const normalizeProbeUrl = (raw) => {
@@ -307,7 +346,7 @@ export function createBridgeServer(options = {}) {
       if (!q || typeof q !== "object") continue;
       if (Array.isArray(q.windows)) {
         for (const w of q.windows) {
-          if (!w || w.unlimited) continue;
+          if (!w || w.unlimited || w.aside) continue;
           const rem = w.remaining != null
             ? Number(w.remaining)
             : (w.used != null ? Math.max(0, 100 - Number(w.used)) : NaN);
@@ -354,34 +393,45 @@ export function createBridgeServer(options = {}) {
           const traceRes = await fetch(`${target}/v1/magpie/trace?after=0`, {
             signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
           });
-          if (traceRes.ok) {
-            const d = await traceRes.json().catch(() => null);
-            if (d && d.object === "trace") {
-              const routes = Array.isArray(d.routes) ? d.routes : [];
-              const active = routes.filter((r) => r && !r.done).length;
-              const recentErr = routes
-                .filter((r) => r && r.done)
-                .slice(-3)
-                .some((r) => Number(r.status) >= 400);
-
-              const now = Date.now();
-              if (now - lastQuotaProbeAt >= quotaProbeIntervalMs) {
-                try {
-                  const qRes = await fetch(`${target}/v1/magpie/quotas?kept=1`, {
-                    signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
-                  });
-                  if (qRes.ok) {
-                    const qd = await qRes.json().catch(() => null);
-                    if (qd && Array.isArray(qd.data)) {
-                      cachedLowQuota = hasLowQuotaInPayload(qd);
-                      lastQuotaProbeAt = Date.now();
-                    }
-                  }
-                } catch (_) { /* keep prior cachedLowQuota */ }
+          let traceOk = traceRes.ok;
+          let d = traceOk ? await traceRes.json().catch(() => null) : null;
+          if (!traceOk && traceRes.status === 403) {
+            const snapRes = await fetch(`${target}/v1/magpie/route-events/snapshot`, {
+              signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
+            });
+            if (snapRes.ok) {
+              const sd = await snapRes.json().catch(() => null);
+              if (sd && typeof sd === "object" && !Array.isArray(sd) && Array.isArray(sd.routes)) {
+                traceOk = true;
+                d = { object: "trace", routes: sd.routes };
               }
-
-              next = { offline: false, active, recentErr, lowQuota: cachedLowQuota };
             }
+          }
+          if (traceOk && d && (d.object === "trace" || Array.isArray(d.routes))) {
+            const routes = Array.isArray(d.routes) ? d.routes : [];
+            const active = routes.filter((r) => r && !r.done).length;
+            const recentErr = routes
+              .filter((r) => r && r.done)
+              .slice(-3)
+              .some((r) => Number(r.status) >= 400);
+
+            const now = Date.now();
+            if (now - lastQuotaProbeAt >= quotaProbeIntervalMs) {
+              try {
+                const qRes = await fetch(`${target}/v1/magpie/quotas?kept=1`, {
+                  signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
+                });
+                if (qRes.ok) {
+                  const qd = await qRes.json().catch(() => null);
+                  if (qd && Array.isArray(qd.data)) {
+                    cachedLowQuota = hasLowQuotaInPayload(qd);
+                    lastQuotaProbeAt = Date.now();
+                  }
+                }
+              } catch (_) { /* keep prior cachedLowQuota */ }
+            }
+
+            next = { offline: false, active, recentErr, lowQuota: cachedLowQuota };
           }
         } catch (_) {
           // Magpie gateway offline or unreachable
@@ -400,7 +450,7 @@ export function createBridgeServer(options = {}) {
   try {
     if (fs.existsSync(modDir)) {
       watcher = fs.watch(modDir, (_eventType, filename) => {
-        if (filename && !/^(main\.js|demo\.json|config\.json|VERSION)$/i.test(String(filename))) return;
+        if (filename && !/^([a-z0-9._-]+\.js|demo\.json|config\.json|VERSION)$/i.test(String(filename))) return;
         clearTimeout(reloadTimer);
         reloadTimer = setTimeout(() => {
           broadcastEvent("reload", { file: String(filename || "main.js"), ts: Date.now() });
@@ -468,6 +518,33 @@ export function createBridgeServer(options = {}) {
         return;
       }
 
+      if (req.method === "GET" && pathname.startsWith("/fonts/")) {
+        const fileName = pathname.slice("/fonts/".length);
+        if (!/^[a-z0-9._-]+\.(?:ttf|woff2)$/i.test(fileName)) {
+          sendJson(res, 404, { error: "Not found" });
+          return;
+        }
+        const fontsBase = path.resolve(WEB_DIR, "fonts");
+        const target = path.resolve(fontsBase, fileName);
+        if (!target.startsWith(`${fontsBase}${path.sep}`)) {
+          sendJson(res, 403, { error: "Forbidden" });
+          return;
+        }
+        try {
+          const data = await fs.promises.readFile(target);
+          const ext = path.extname(target).toLowerCase();
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+            "Cache-Control": "public, max-age=86400",
+          });
+          res.end(data);
+        } catch (_) {
+          sendJson(res, 404, { error: "Font not found" });
+        }
+        return;
+      }
+
       if (req.method === "GET" && pathname.startsWith("/shim/")) {
         const fileName = pathname.slice("/shim/".length);
         if (!/^[a-z0-9-]+\.mjs$/i.test(fileName)) {
@@ -485,9 +562,36 @@ export function createBridgeServer(options = {}) {
         return;
       }
 
-      if (req.method === "GET" && pathname === "/mod/main.js") {
-        const raw = await fs.promises.readFile(path.join(modDir, "main.js"), "utf8");
-        const rewritten = rewriteModImports(raw);
+      if (req.method === "GET" && pathname.startsWith("/mod/")) {
+        let rel;
+        try {
+          rel = decodeURIComponent(pathname.slice("/mod/".length));
+        } catch (_) {
+          sendJson(res, 400, { error: "Malformed mod path" });
+          return;
+        }
+        if (!rel || !rel.endsWith(".js") || rel.includes("\0") || rel.includes("\\") || path.posix.normalize(rel).startsWith("..")) {
+          sendJson(res, 403, { error: "Forbidden mod path" });
+          return;
+        }
+        const base = path.resolve(modDir);
+        const target = path.resolve(base, rel);
+        if (!target.startsWith(`${base}${path.sep}`)) {
+          sendJson(res, 403, { error: "Forbidden mod path" });
+          return;
+        }
+        let raw;
+        try {
+          raw = await fs.promises.readFile(target, "utf8");
+        } catch (err) {
+          if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+            sendJson(res, 404, { error: "Mod module not found" });
+            return;
+          }
+          throw err;
+        }
+        const relPosix = path.relative(base, target).split(path.sep).join("/");
+        const rewritten = rewriteModImports(raw, { relPath: relPosix, isEntry: relPosix === "main.js" });
         res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": MIME_TYPES[".js"], "Cache-Control": "no-store" });
         res.end(rewritten);
         return;
@@ -543,6 +647,7 @@ export function createBridgeServer(options = {}) {
           appHome,
           demo,
           modMtime,
+          sidebarActive: computeSidebarActive(),
           shared: Object.fromEntries(shared.entries()),
           lastNotify,
           notifySeq,
@@ -552,6 +657,26 @@ export function createBridgeServer(options = {}) {
 
       if (req.method === "GET" && pathname === "/api/events") {
         const modVersion = await readModVersionFile(modDir);
+        if (req.destroyed || res.destroyed) return;
+        const kind = String(reqUrl.searchParams.get("kind") || "").trim().toLowerCase();
+        const rawClientId = String(reqUrl.searchParams.get("clientId") || "").trim();
+        const clientId = rawClientId && rawClientId.length <= 128 ? rawClientId : `sse-${++clientSeq}`;
+        const visibleParam = reqUrl.searchParams.get("visible");
+        const initialVisible = visibleParam === null ? true : !(visibleParam === "0" || visibleParam === "false");
+        const isSidebarClient = kind === "sidebar";
+
+        if (isSidebarClient) {
+          const existing = sidebarClients.get(clientId);
+          const sockets = existing?.sockets ?? new Set();
+          sockets.add(res);
+          sidebarClients.set(clientId, {
+            visible: initialVisible,
+            updatedAt: Date.now(),
+            sockets,
+          });
+          syncSidebarActive();
+        }
+
         res.writeHead(200, {
           ...SECURITY_HEADERS,
           "Content-Type": "text/event-stream; charset=utf-8",
@@ -562,6 +687,7 @@ export function createBridgeServer(options = {}) {
           ok: true,
           bootId,
           version: BRIDGE_VERSION,
+          sidebarActive: computeSidebarActive(),
           shared: Object.fromEntries(shared.entries()),
           lastNotify,
           notifySeq,
@@ -570,13 +696,61 @@ export function createBridgeServer(options = {}) {
           demo,
         })}\n\n`);
         sseClients.add(res);
-        const ka = setInterval(() => {
-          try { res.write(": keepalive\n\n"); } catch (_) { clearInterval(ka); }
-        }, 20000);
-        req.on("close", () => {
+        let cleaned = false;
+        let ka = null;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
           clearInterval(ka);
           sseClients.delete(res);
-        });
+          if (isSidebarClient) {
+            const entry = sidebarClients.get(clientId);
+            if (entry) {
+              entry.sockets.delete(res);
+              if (entry.sockets.size === 0) {
+                sidebarClients.delete(clientId);
+              }
+            }
+            syncSidebarActive();
+          }
+        };
+        ka = setInterval(() => {
+          try {
+            res.write(": keepalive\n\n");
+          } catch (_) {
+            cleanup();
+          }
+        }, 20000);
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+        res.on("error", cleanup);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/client-state") {
+        if (!requireToken(req, res)) return;
+        const body = await readJsonBody(req);
+        const clientId = String(body.clientId || "").trim();
+        if (!clientId || clientId.length > 128) {
+          sendJson(res, 400, { error: "Invalid or missing clientId" });
+          return;
+        }
+        const kind = String(body.kind || "").trim().toLowerCase();
+        if (kind === "sidebar") {
+          if (body.closed === true) {
+            sidebarClients.delete(clientId);
+          } else {
+            const existing = sidebarClients.get(clientId);
+            const sockets = existing?.sockets ?? new Set();
+            sidebarClients.set(clientId, {
+              visible: Boolean(body.visible),
+              updatedAt: Date.now(),
+              sockets,
+            });
+          }
+          syncSidebarActive();
+        }
+        sendJson(res, 200, { ok: true, sidebarActive: computeSidebarActive() });
         return;
       }
 
@@ -608,10 +782,66 @@ export function createBridgeServer(options = {}) {
         return;
       }
 
+      if (req.method === "POST" && pathname === "/api/writefile") {
+        if (!requireToken(req, res)) return;
+        if (demo) {
+          sendJson(res, 403, { error: "Writes disabled in demo mode" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        let target;
+        try {
+          target = validateWriteFilePath(body.path, modDir, appHome);
+        } catch (err) {
+          sendJson(res, 403, { error: String(err?.message || err) });
+          return;
+        }
+        const hasExpected = Object.prototype.hasOwnProperty.call(body, "expected") && body.expected !== undefined;
+        if (hasExpected) {
+          if (body.expected !== null && typeof body.expected !== "string") {
+            sendJson(res, 400, { error: "expected must be string or null" });
+            return;
+          }
+          let exists = false;
+          let current = "";
+          try {
+            current = await fs.promises.readFile(target, "utf8");
+            exists = true;
+          } catch (err) {
+            if (err?.code !== "ENOENT") throw err;
+          }
+          if (body.expected === null && exists) {
+            sendJson(res, 409, { error: "writeTextFile stale snapshot: expected null, file exists", code: "ECAS" });
+            return;
+          }
+          if (typeof body.expected === "string" && (!exists || current !== body.expected)) {
+            sendJson(res, 409, { error: "writeTextFile stale snapshot: content mismatch", code: "ECAS" });
+            return;
+          }
+        }
+        const content = String(body.content ?? "");
+        const dir = path.dirname(target);
+        const isAuthFile = isGatewayAuthCurlFile(path.basename(target));
+        await fs.promises.mkdir(dir, { recursive: true });
+        const tmp = path.join(dir, `.${path.basename(target)}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`);
+        try {
+          await fs.promises.writeFile(tmp, content, isAuthFile ? { encoding: "utf8", mode: 0o600 } : "utf8");
+          if (isAuthFile) {
+            await fs.promises.chmod(tmp, 0o600);
+          }
+          await fs.promises.rename(tmp, target);
+        } catch (err) {
+          await fs.promises.rm(tmp, { force: true }).catch(() => {});
+          throw err;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/api/exec") {
         if (!requireToken(req, res)) return;
         const body = await readJsonBody(req);
-        const check = validateExecRequest(body.cmd, body.args);
+        const check = validateExecRequest(body.cmd, body.args, body.opts, { modDir, appHome });
         if (check.kind === "blocked") {
           sendJson(res, 403, { error: check.reason, code: 1, stdout: "", stderr: check.reason });
           return;
@@ -746,6 +976,8 @@ export function createBridgeServer(options = {}) {
         try { client.end(); } catch (_) { /* ignore */ }
       }
       sseClients.clear();
+      sidebarClients.clear();
+      lastBroadcastSidebarActive = false;
       await new Promise((resolve) => server.close(() => resolve()));
     },
   };
