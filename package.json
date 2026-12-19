@@ -1,6 +1,6 @@
 {
   "name": "alma-magpie-bridge",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Local GPUI-to-DOM shim & loopback bridge rendering unmodified herdr-magpie inside macOS Alma",
   "type": "module",
   "engines": {

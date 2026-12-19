@@ -9,13 +9,18 @@ export class View {
 const fmtNum = (n) => (Number.isFinite(n) ? Number(n.toFixed(2)) : 0);
 
 export class PathBuilder {
-  constructor(strokeWidth = 1) {
+  constructor(strokeWidth = 1, mode = "stroke") {
     this.width = Number.isFinite(strokeWidth) ? strokeWidth : 1;
+    this.mode = mode === "fill" ? "fill" : "stroke";
     this.cmds = [];
   }
 
   static stroke(width = 1) {
-    return new PathBuilder(width);
+    return new PathBuilder(width, "stroke");
+  }
+
+  static fill() {
+    return new PathBuilder(0, "fill");
   }
 
   move_to(x, y) {
@@ -34,6 +39,27 @@ export class PathBuilder {
     return this;
   }
 
+  add_polygon(points, closed = true) {
+    if (!Array.isArray(points) || points.length === 0) return this;
+    let started = false;
+    for (const pt of points) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const x = Number(pt[0]);
+      const y = Number(pt[1]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      if (!started) {
+        this.cmds.push(`M ${fmtNum(x)} ${fmtNum(y)}`);
+        started = true;
+      } else {
+        this.cmds.push(`L ${fmtNum(x)} ${fmtNum(y)}`);
+      }
+    }
+    if (started && closed !== false) {
+      this.cmds.push("Z");
+    }
+    return this;
+  }
+
   close() {
     this.cmds.push("Z");
     return this;
@@ -41,6 +67,7 @@ export class PathBuilder {
 
   build() {
     return {
+      mode: this.mode,
       width: this.width,
       d: this.cmds.join(" "),
     };
@@ -381,6 +408,7 @@ export function image(assetPath) {
 export function paint_path(pathObj, color) {
   return makeBuilder("paint_path", {
     pathData: {
+      mode: pathObj?.mode === "fill" ? "fill" : "stroke",
       d: String(pathObj?.d || ""),
       width: Number.isFinite(pathObj?.width) ? pathObj.width : 1,
       color: String(color || "currentColor"),
@@ -984,15 +1012,24 @@ export function patchOne(existing, vnodeInput, cx, doc = document, tipCtrl = nul
     let pathEl = el.firstElementChild;
     if (!pathEl) {
       pathEl = doc.createElementNS("http://www.w3.org/2000/svg", "path");
-      pathEl.setAttribute("fill", "none");
-      pathEl.setAttribute("stroke-linecap", "round");
-      pathEl.setAttribute("stroke-linejoin", "round");
       el.appendChild(pathEl);
     }
     const pd = vnode.pathData || {};
-    if (pathEl.getAttribute("d") !== (pd.d || "")) pathEl.setAttribute("d", pd.d || "");
-    if (pathEl.getAttribute("stroke") !== (pd.color || "currentColor")) pathEl.setAttribute("stroke", pd.color || "currentColor");
-    if (pathEl.getAttribute("stroke-width") !== String(pd.width ?? 1)) pathEl.setAttribute("stroke-width", String(pd.width ?? 1));
+    const d = pd.d || "";
+    const color = pd.color || "currentColor";
+    if (pathEl.getAttribute("d") !== d) pathEl.setAttribute("d", d);
+    if (pd.mode === "fill") {
+      if (pathEl.getAttribute("fill") !== color) pathEl.setAttribute("fill", color);
+      if (pathEl.getAttribute("stroke") !== "none") pathEl.setAttribute("stroke", "none");
+      if (pathEl.getAttribute("stroke-width") !== null) pathEl.removeAttribute("stroke-width");
+    } else {
+      if (pathEl.getAttribute("fill") !== "none") pathEl.setAttribute("fill", "none");
+      if (pathEl.getAttribute("stroke") !== color) pathEl.setAttribute("stroke", color);
+      const sw = String(pd.width ?? 1);
+      if (pathEl.getAttribute("stroke-width") !== sw) pathEl.setAttribute("stroke-width", sw);
+      if (pathEl.getAttribute("stroke-linecap") !== "round") pathEl.setAttribute("stroke-linecap", "round");
+      if (pathEl.getAttribute("stroke-linejoin") !== "round") pathEl.setAttribute("stroke-linejoin", "round");
+    }
     return el;
   }
 

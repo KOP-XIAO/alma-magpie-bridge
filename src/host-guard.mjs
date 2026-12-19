@@ -102,8 +102,20 @@ export function rewriteModImports(source, { relPath = "main.js", isEntry } = {})
   return out;
 }
 
+function resolveDataRoutingDir(modDir, appHome) {
+  const baseHome = appHome
+    ? path.resolve(appHome)
+    : path.dirname(path.dirname(path.resolve(modDir)));
+  return path.resolve(baseHome, "data", "routing");
+}
+
+function isTopLevelAuthInDir(resolved, dir) {
+  return path.dirname(resolved) === dir && isGatewayAuthCurlFile(path.basename(resolved));
+}
+
 /**
- * Restrict readTextFile access strictly to files inside the resolved modDir.
+ * Restrict readTextFile access strictly to files inside the resolved modDir
+ * or top-level `.gw-auth*.curl` files inside `<appHome>/data/routing/`.
  */
 export function validateReadFilePath(rawPath, modDir, appHome) {
   const input = String(rawPath || "").trim();
@@ -129,6 +141,9 @@ export function validateReadFilePath(rawPath, modDir, appHome) {
         }
       }
     }
+    if (isTopLevelAuthInDir(resolved, resolveDataRoutingDir(modDir, appHome))) {
+      return resolved;
+    }
     throw new Error(`Access denied outside routing mod directory: ${rawPath}`);
   }
   return resolved;
@@ -147,16 +162,16 @@ export function isGatewayAuthCurlFile(fileName) {
 
 /**
  * Restrict writeTextFile access strictly to top-level config.json / config.json.bak
- * or `.gw-auth*.curl` auth files inside modDir.
+ * or `.gw-auth*.curl` auth files inside modDir or `<appHome>/data/routing/`.
  */
 export function validateWriteFilePath(rawPath, modDir, appHome) {
   const target = validateReadFilePath(rawPath, modDir, appHome);
   const baseMod = path.resolve(modDir);
   const fileName = path.basename(target);
-  if (
-    path.dirname(target) !== baseMod
-    || (!ALLOWED_WRITABLE_MOD_FILES.has(fileName) && !isGatewayAuthCurlFile(fileName))
-  ) {
+  const inModDir = path.dirname(target) === baseMod
+    && (ALLOWED_WRITABLE_MOD_FILES.has(fileName) || isGatewayAuthCurlFile(fileName));
+  const inDataDir = isTopLevelAuthInDir(target, resolveDataRoutingDir(modDir, appHome));
+  if (!inModDir && !inDataDir) {
     throw new Error(`Access denied for write outside routing config.json: ${rawPath}`);
   }
   return target;

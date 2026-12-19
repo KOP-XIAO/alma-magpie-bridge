@@ -74,13 +74,10 @@ export function appHome() {
 
 function hostWindow() {
   const visible = typeof document === "undefined" ? true : !document.hidden;
-  const active = typeof document === "undefined" || typeof document.hasFocus !== "function"
-    ? visible
-    : (visible && document.hasFocus());
   return {
     platform: "macos",
     visible,
-    active,
+    active: visible,
   };
 }
 

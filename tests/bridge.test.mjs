@@ -63,6 +63,13 @@ test("validateReadFilePath and validateWriteFilePath scope access to modDir and 
   assert.equal(validateWriteFilePath(`${home}/mods/routing/config.json.bak`, modDir, home), path.resolve(modDir, "config.json.bak"));
   assert.equal(validateWriteFilePath(`${home}/mods/routing/.gw-auth.curl`, modDir, home), path.resolve(modDir, ".gw-auth.curl"));
   assert.equal(validateWriteFilePath(`${home}/mods/routing/.gw-auth-url-1.curl`, modDir, home), path.resolve(modDir, ".gw-auth-url-1.curl"));
+  assert.equal(validateReadFilePath(`${home}/data/routing/.gw-auth-url-1.curl`, modDir, home), path.resolve(home, "data", "routing", ".gw-auth-url-1.curl"));
+  assert.equal(validateWriteFilePath(`${home}/data/routing/.gw-auth-url-1.curl`, modDir, home), path.resolve(home, "data", "routing", ".gw-auth-url-1.curl"));
+  assert.equal(validateReadFilePath("/virtual-home/data/routing/.gw-auth.curl", modDir, "/virtual-home"), path.resolve("/virtual-home", "data", "routing", ".gw-auth.curl"));
+  assert.throws(() => validateReadFilePath(`${home}/data/routing/other.txt`, modDir, home), /Access denied/);
+  assert.throws(() => validateWriteFilePath(`${home}/data/routing/other.txt`, modDir, home), /Access denied/);
+  assert.throws(() => validateWriteFilePath(`${home}/data/routing/sub/.gw-auth-url-1.curl`, modDir, home), /Access denied/);
+  assert.throws(() => validateWriteFilePath(`${home}/data/routing/../.gw-auth-url-1.curl`, modDir, home), /Access denied/);
   assert.throws(() => validateWriteFilePath(`${home}/mods/routing/main.js`, modDir, home), /Access denied/);
   assert.throws(() => validateWriteFilePath(`${home}/mods/routing/sub/config.json`, modDir, home), /Access denied/);
   assert.throws(() => validateWriteFilePath(`${home}/mods/routing/sub/.gw-auth-url-1.curl`, modDir, home), /Access denied/);
@@ -98,6 +105,14 @@ test("validateExecRequest allows expected curl/magpie calls and blocks injection
   ], {}, { modDir, appHome: home });
   assert.equal(eqConfig.kind, "spawn");
   assert.equal(eqConfig.args[0], `--config=${path.resolve(modDir, ".gw-auth.curl")}`);
+
+  const dataAuthConfig = validateExecRequest("curl", [
+    "-K", `${home}/data/routing/.gw-auth-url-1.curl`,
+    "https://gw.example.com/v1/magpie/trace?after=0",
+  ], {}, { modDir, appHome: home });
+  assert.equal(dataAuthConfig.kind, "spawn");
+  assert.equal(dataAuthConfig.args[1], path.resolve(home, "data", "routing", ".gw-auth-url-1.curl"));
+  assert.equal(validateExecRequest("curl", ["-K", `${home}/data/routing/config.json`, "https://example.com"], {}, { modDir, appHome: home }).kind, "blocked");
 
   assert.equal(validateExecRequest("curl", ["-X", "DELETE", "https://example.com"]).kind, "blocked");
   assert.equal(validateExecRequest("curl", ["--request=PUT", "https://example.com"]).kind, "blocked");
@@ -351,6 +366,8 @@ test("resolveNodeBinary and async helpers avoid Alma.app bundled runtimes and sy
 
   const mockExecFile = async (bin, args) => {
     if (bin === "curl") {
+      assert.ok(args.includes("--proto") && args.includes("=https") && args.includes("--proto-redir") && args.includes("--"),
+        `curl call must enforce HTTPS and -- delimiter: ${args.join(" ")}`);
       if (args.includes("-w") && args.includes("%{url_effective}")) {
         return { stdout: "https://github.com/dorokuma/herdr-magpie/releases/tag/v0.8.0", stderr: "" };
       }
@@ -368,8 +385,8 @@ test("resolveNodeBinary and async helpers avoid Alma.app bundled runtimes and sy
       throw new Error(`Unexpected curl URL: ${url}`);
     }
     if (bin === "tar") {
-      execFileSync("tar", args);
-      return { stdout: "", stderr: "" };
+      const stdout = execFileSync("tar", args, { encoding: "utf8" });
+      return { stdout, stderr: "" };
     }
     throw new Error(`Unexpected bin: ${bin}`);
   };
@@ -391,6 +408,55 @@ test("resolveNodeBinary and async helpers avoid Alma.app bundled runtimes and sy
   assert.equal(fs.readFileSync(path.join(destDir, "main.js"), "utf8"), "// v0.8.0 routing mod\n");
   assert.equal(JSON.parse(fs.readFileSync(path.join(destDir, "config.json"), "utf8")).baseUrl, "http://127.0.0.1:3425");
 
+  // Even when destination has no config.json, a rogue config.json inside the archive is never written
+  const noCfgDest = path.join(work, "nocfg", "mods", "routing");
+  await syncRoutingMod({ ref: "v0.8.0", dest: noCfgDest, requireChecksum: true, execFileFn: mockExecFile });
+  assert.equal(fs.existsSync(path.join(noCfgDest, "config.json")), false, "rogue config.json must never be installed");
+
+  // Shared Herdr home sync updates tabs-routing and merges layouts/Magpie.json while keeping custom injections
+  const herdrRoot = path.join(work, "shared-herdr");
+  fs.mkdirSync(path.join(herdrRoot, "mods", "routing"), { recursive: true });
+  fs.mkdirSync(path.join(herdrRoot, "mods", "tabs-routing"), { recursive: true });
+  fs.mkdirSync(path.join(herdrRoot, "layouts"), { recursive: true });
+  fs.writeFileSync(path.join(herdrRoot, "mods", "tabs-routing", "main.js"), "// old tabs\n");
+  fs.writeFileSync(path.join(herdrRoot, "layouts", "Magpie.json"), JSON.stringify({
+    cloned_from: { name: "Old" },
+    link_handlers: ["loupe"],
+    children: [{ id: "sheet", children: [{ id: "panel" }, { id: "loupe" }] }],
+  }));
+  const tabsSrc = path.join(srcRoot, "mods", "tabs-routing");
+  const layoutsSrc = path.join(srcRoot, "layouts");
+  fs.mkdirSync(tabsSrc, { recursive: true });
+  fs.mkdirSync(layoutsSrc, { recursive: true });
+  fs.writeFileSync(path.join(tabsSrc, "main.js"), "// v0.8.0 tabs\n");
+  fs.writeFileSync(path.join(modSrc, "layout-merge.js"), 'export function mergeLayoutMagpie(oldDoc, newDoc) { return { ...newDoc, link_handlers: oldDoc.link_handlers || [] }; }\n');
+  fs.writeFileSync(path.join(layoutsSrc, "Magpie.json"), JSON.stringify({ cloned_from: { name: "New" }, children: [{ id: "sheet", children: [{ id: "panel" }] }] }));
+  execFileSync("tar", ["-czf", releaseTgz, "-C", work, "herdr-magpie-0.8.0"]);
+  servedSha = `${computeFileSha256(releaseTgz)}  herdr-magpie-0.8.0.tar.gz\n`;
+  await syncRoutingMod({
+    ref: "v0.8.0",
+    dest: path.join(herdrRoot, "mods", "routing"),
+    requireChecksum: true,
+    execFileFn: mockExecFile,
+  });
+  assert.equal(fs.readFileSync(path.join(herdrRoot, "mods", "tabs-routing", "main.js"), "utf8"), "// v0.8.0 tabs\n");
+  const mergedLayout = JSON.parse(fs.readFileSync(path.join(herdrRoot, "layouts", "Magpie.json"), "utf8"));
+  assert.deepEqual(mergedLayout.cloned_from, { name: "New" });
+  assert.deepEqual(mergedLayout.link_handlers, ["loupe"]);
+
+  // Reject symlink entries even when checksum matches
+  const evilDir = path.join(work, "evil", "herdr-magpie-0.8.0", "mods", "routing");
+  fs.mkdirSync(evilDir, { recursive: true });
+  fs.writeFileSync(path.join(evilDir, "main.js"), "// evil\n");
+  fs.symlinkSync("/etc/passwd", path.join(evilDir, "leak.js"));
+  execFileSync("tar", ["-czf", releaseTgz, "-C", path.join(work, "evil"), "herdr-magpie-0.8.0"]);
+  servedSha = `${computeFileSha256(releaseTgz)}  herdr-magpie-0.8.0.tar.gz\n`;
+  await assert.rejects(
+    () => syncRoutingMod({ ref: "v0.8.0", dest: destDir, requireChecksum: true, execFileFn: mockExecFile }),
+    /link\/special/i
+  );
+
+  // Reject checksum mismatch
   servedSha = `${"0".repeat(64)}  herdr-magpie-0.8.0.tar.gz\n`;
   fs.writeFileSync(path.join(destDir, "main.js"), "// untouched main\n");
   await assert.rejects(
@@ -868,6 +934,30 @@ test("v0.17.0 parity: writefile enforces 0600 + CAS on .gw-auth files and probe 
       body: JSON.stringify({ path: authPath, content: "overwrite", expected: null }),
     });
     assert.equal(wConflict.status, 409);
+
+    // 1b. v0.17.1+ data/routing/.gw-auth-*.curl supports write/read (0600 + CAS) and disallowed read returns 403
+    const dataAuthPath = `${appHome}/data/routing/.gw-auth-url-1.curl`;
+    const dw = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: dataAuthPath, content: 'header = "Authorization: Bearer tok2"\n', expected: null }),
+    });
+    assert.equal(dw.status, 200);
+    const dst = fs.statSync(path.join(appHome, "data", "routing", ".gw-auth-url-1.curl"));
+    assert.equal(dst.mode & 0o777, 0o600, "data/routing .gw-auth file gets 0600 permissions");
+    const dr = await fetch(`${base}/api/readfile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: dataAuthPath }),
+    });
+    assert.equal(dr.status, 200);
+    assert.equal((await dr.json()).content, 'header = "Authorization: Bearer tok2"\n');
+    const badRead = await fetch(`${base}/api/readfile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: `${appHome}/data/routing/secret.txt` }),
+    });
+    assert.equal(badRead.status, 403, "disallowed /api/readfile path returns 403 instead of 500");
 
     // 2. probe fallback on trace 403 -> /v1/magpie/route-events/snapshot, skipping aside windows in lowQuota
     let rs = null;

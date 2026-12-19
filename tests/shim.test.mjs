@@ -55,13 +55,42 @@ test("PathBuilder converts GPUI cubic_bezier_to(to, c1, c2) to valid SVG cubic p
     .cubic_bezier_to(100, 80, 55, 20, 55, 80)
     .line_to(120, 80)
     .build();
+  assert.equal(built.mode, "stroke");
   assert.equal(built.width, 2.5);
   assert.equal(built.d, "M 10 20 C 55 20, 55 80, 100 80 L 120 80");
 
   const vp = paint_path(built, "#34d399").absolute().inset_0().__vnodeData;
   assert.equal(vp.kind, "paint_path");
+  assert.equal(vp.pathData.mode, "stroke");
   assert.equal(vp.pathData.d, built.d);
   assert.equal(vp.pathData.color, "#34d399");
+
+  const filled = PathBuilder.fill()
+    .add_polygon([[0, 0], [10, 2], [10, 8], [0, 10]], true)
+    .build();
+  assert.equal(filled.mode, "fill");
+  assert.equal(filled.d, "M 0 0 L 10 2 L 10 8 L 0 10 Z");
+  const openPoly = PathBuilder.fill().add_polygon([[1, 2], [NaN, 4], [5, 6]], false).build();
+  assert.equal(openPoly.d, "M 1 2 L 5 6");
+
+  // Reused <svg data-kind="paint_path"> node switches cleanly between fill and stroke modes
+  const doc = makeMockDoc();
+  const fillDom = patchOne(null, paint_path(filled, "#5e95d7"), {}, doc, null);
+  const pathEl = fillDom.firstElementChild;
+  assert.equal(pathEl.getAttribute("fill"), "#5e95d7");
+  assert.equal(pathEl.getAttribute("stroke"), "none");
+  assert.equal(pathEl.getAttribute("stroke-width"), null);
+
+  const strokeDom = patchOne(fillDom, paint_path(built, "#34d399"), {}, doc, null);
+  assert.equal(strokeDom, fillDom);
+  assert.equal(pathEl.getAttribute("fill"), "none");
+  assert.equal(pathEl.getAttribute("stroke"), "#34d399");
+  assert.equal(pathEl.getAttribute("stroke-width"), "2.5");
+
+  patchOne(strokeDom, paint_path(filled, "#eab308"), {}, doc, null);
+  assert.equal(pathEl.getAttribute("fill"), "#eab308");
+  assert.equal(pathEl.getAttribute("stroke"), "none");
+  assert.equal(pathEl.getAttribute("stroke-width"), null);
 });
 
 test("mods/routing/main.js executes cleanly against the GPUI shim and renders demo.json tree", async (t) => {
@@ -270,7 +299,11 @@ test("herdr.mjs exports window(), checking(), props(), hc(), writeTextFile(), an
       hidden: false,
     });
 
-    globalThis.document = { hidden: true };
+    globalThis.document = { hidden: false, hasFocus: () => false };
+    assert.deepEqual(herdrShim.window(), { platform: "macos", visible: true, active: true });
+    assert.equal(herdrShim.layout().hidden, false);
+
+    globalThis.document = { hidden: true, hasFocus: () => true };
     assert.deepEqual(herdrShim.window(), { platform: "macos", visible: false, active: false });
     assert.equal(herdrShim.layout().hidden, true);
   } finally {
@@ -508,6 +541,17 @@ test("modular v0.16.7 progressive brand hover, StageView entity, gateway form in
     const domRoot = patchOne(null, view.render(cx), cx, doc, null);
     assert.ok(domRoot);
     assert.equal(patchEntity(view._stageEntity), true);
+
+    // Ensure StageView and StageAnimView render cleanly with zero errors across all 3 styles
+    for (const style of ["stream", "magpie", "minimal"]) {
+      view.stageStyle = style;
+      view._stageEntity.view.render(cx);
+      assert.equal(view._stageRenderError || null, null, `${style} stage static render error`);
+      if (view._stageAnimEntity) {
+        view._stageAnimEntity.view.render(cx);
+        assert.equal(view._stageAnimRenderError || null, null, `${style} stage anim render error`);
+      }
+    }
 
     view.hoverBrand("slot", false, cx);
     view.hoverBrand("title", false, cx);

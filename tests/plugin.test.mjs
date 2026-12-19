@@ -770,7 +770,7 @@ test('package.json matches root manifest.json identity, version and plugin impor
   assert.equal(manifest.id, 'alma-magpie-bridge');
   assert.equal(manifest.name, 'Alma Magpie Bridge');
   assert.equal(manifest.main, 'alma-plugin/main.js');
-  assert.equal(manifest.version, '0.8.2');
+  assert.equal(manifest.version, '0.8.3');
   assert.equal(pkg.version, manifest.version);
   for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
     if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;

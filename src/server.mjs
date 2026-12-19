@@ -757,7 +757,13 @@ export function createBridgeServer(options = {}) {
       if (req.method === "POST" && pathname === "/api/readfile") {
         if (!requireToken(req, res)) return;
         const body = await readJsonBody(req);
-        const target = validateReadFilePath(body.path, modDir, appHome);
+        let target;
+        try {
+          target = validateReadFilePath(body.path, modDir, appHome);
+        } catch (err) {
+          sendJson(res, 403, { error: String(err?.message || err) });
+          return;
+        }
         const isConfigJson = path.basename(target) === "config.json";
         let existing = "";
         try {
