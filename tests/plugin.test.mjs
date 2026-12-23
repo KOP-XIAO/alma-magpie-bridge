@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { setImmediate as settle, setTimeout as delay } from 'node:timers/promises';
 import { activate, buildPopoverItems, formatStatusBarText } from '../alma-plugin/main.js';
@@ -556,6 +557,9 @@ test('check-updates self-heals missing installUrl via DELETE -> POST -> PUT usin
       assert.equal(init.signal?.aborted, false);
       return Response.json({ ok: true });
     }
+    if (u === 'https://github.com/KOP-XIAO/alma-magpie-bridge' && method === 'HEAD') {
+      return new Response(null, { status: 200 });
+    }
     if (u === 'http://127.0.0.1:23999/api/plugins' && method === 'POST') {
       assert.equal(init.signal?.aborted, false);
       return Response.json({ id: 'alma-magpie-bridge', version: '99.0.0' });
@@ -601,13 +605,14 @@ test('check-updates self-heals missing installUrl via DELETE -> POST -> PUT usin
       'GET http://127.0.0.1:23999/api/plugins/updates',
       'GET http://127.0.0.1:23999/api/plugins/alma-magpie-bridge',
       'GET https://api.github.com/repos/KOP-XIAO/alma-magpie-bridge/contents/manifest.json',
+      'HEAD https://github.com/KOP-XIAO/alma-magpie-bridge',
       'DELETE http://127.0.0.1:23999/api/plugins/alma-magpie-bridge',
       'POST http://127.0.0.1:23999/api/plugins',
       'PUT http://127.0.0.1:23999/api/plugins/alma-magpie-bridge/settings',
     ]
   );
-  assert.deepEqual(apiCalls[4].body, { sourcePath: 'https://github.com/KOP-XIAO/alma-magpie-bridge' });
-  assert.deepEqual(apiCalls[5].body, { 'almaMagpie.keepBridgeRunning': true });
+  assert.deepEqual(apiCalls[5].body, { sourcePath: 'https://github.com/KOP-XIAO/alma-magpie-bridge' });
+  assert.deepEqual(apiCalls[6].body, { 'almaMagpie.keepBridgeRunning': true });
   assert.ok(notifications.some(n => n.msg.includes('linked to GitHub for future one-click updates')));
 });
 
@@ -770,7 +775,7 @@ test('package.json matches root manifest.json identity, version and plugin impor
   assert.equal(manifest.id, 'alma-magpie-bridge');
   assert.equal(manifest.name, 'Alma Magpie Bridge');
   assert.equal(manifest.main, 'alma-plugin/main.js');
-  assert.equal(manifest.version, '0.8.3');
+  assert.equal(manifest.version, '0.8.4');
   assert.equal(pkg.version, manifest.version);
   for (const name of fs.readdirSync(new URL('../alma-plugin/', import.meta.url))) {
     if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;
@@ -895,4 +900,92 @@ test('autoOpenBlankBrowser fills blank workspace on sidebarActive drop and respe
   await delay(360);
   assert.equal(fillBlankBrowserDock.mock.callCount(), 3);
   assert.equal(fillCalls[2].attemptedSnapshot.size, 0);
+});
+
+test('v0.8.4 plugin strips IPv6 brackets, rebinds embedded bridge on bridgeUrl change, and backs off idle autoFill', async t => {
+  const started = [];
+  const closed = [];
+  const tmpModDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alma-magpie-rebind-'));
+  fs.writeFileSync(path.join(tmpModDir, 'main.js'), 'export default class R {}');
+  t.after(() => fs.rmSync(tmpModDir, { recursive: true, force: true }));
+
+  const settings = new Map([['almaMagpie.bridgeUrl', 'http://[::1]:3429']]);
+  const settingsListeners = new Set();
+  const intervals = [];
+  const intervalMock = t.mock.method(globalThis, 'setInterval', (fn, ms) => {
+    intervals.push({ fn, ms });
+    return { unref() {} };
+  });
+  t.mock.method(globalThis, 'fetch', async () => new Response('offline', { status: 503 }));
+  const createBridgeServer = t.mock.fn(({ host, port }) => {
+    const idx = started.length;
+    started.push({ host, port });
+    return {
+      listen: async () => ({ host, port }),
+      close: async () => { closed.push(idx); },
+    };
+  });
+  const fillBlankBrowserDock = t.mock.fn(async () => ({ navigated: false, reason: 'not_blank' }));
+  const context = {
+    id: 'alma-magpie-bridge',
+    settings: {
+      get: (k, fb) => settings.get(k) ?? fb,
+      update: async (k, v) => {
+        settings.set(k, v);
+        for (const fn of settingsListeners) fn({ key: k });
+      },
+      onDidChange: (fn) => {
+        settingsListeners.add(fn);
+        return { dispose: () => settingsListeners.delete(fn) };
+      },
+    },
+    logger: { info() {}, warn() {} },
+    events: { on: () => ({ dispose() {} }) },
+    commands: { execute: () => {}, register: () => ({ dispose() {} }) },
+    ui: {
+      createStatusBarItem: (opts) => ({ ...opts, show() {}, dispose() {} }),
+      showNotification() {},
+      showWarning() {},
+    },
+  };
+  const plugin = await activate(context, async () => null, {
+    manageBridge: true,
+    prewarm: false,
+    backgroundUpdateCheck: false,
+    createBridgeServer,
+    resolveModLocation: () => ({ modDir: tmpModDir }),
+    fillBlankBrowserDock,
+  });
+  t.after(() => plugin.dispose());
+  await settle();
+
+  assert.equal(started.length, 1);
+  assert.equal(started[0].host, '::1');
+  assert.equal(started[0].port, 3429);
+
+  await context.settings.update('almaMagpie.bridgeUrl', 'http://127.0.0.1:3430');
+  await settle();
+  await settle();
+  assert.deepEqual(closed, [0], 'previous embedded bridge closes on bridgeUrl change');
+  assert.equal(started.length, 2);
+  assert.equal(started[1].host, '127.0.0.1');
+  assert.equal(started[1].port, 3430);
+  assert.ok(intervalMock.mock.callCount() >= 2);
+});
+
+test('v0.8.4 autoFill backs off after repeated not_blank polls', async t => {
+  const okStatus = () => Response.json({
+    ok: true,
+    bootId: 'boot-backoff',
+    sidebarActive: false,
+    lastNotify: null,
+    shared: { 'routing.status': { active: 0 } },
+  });
+  const fillBlankBrowserDock = t.mock.fn(async () => ({ navigated: false, reason: 'not_blank' }));
+  const h = await host(t, [okStatus()], { fillBlankBrowserDock });
+  const watchTick = h.interval.mock.calls[1].arguments[0];
+  await watchTick();
+  await watchTick();
+  await watchTick();
+  assert.equal(fillBlankBrowserDock.mock.callCount(), 2, '3rd immediate poll backs off after 2 not_blank results');
 });

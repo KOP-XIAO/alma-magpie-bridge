@@ -154,14 +154,15 @@ export async function openFloatingPanel(baseUrl, dimensions = {}) {
   if (process.platform !== 'darwin') throw new Error('The floating Magpie panel requires macOS.');
   const request = makePanelRequest(baseUrl, dimensions);
   const running = await listRunningPanels();
-  if (request.action === 'close' && running.length === 0) return;
+  if (request.action === 'close') {
+    if (running.length > 0) await stopStalePanels('');
+    return;
+  }
 
   const app = await buildFloatingPanel();
   const appDigestMatch = app.match(/\/([0-9a-f]{16})\/Magpie\.app$/i);
   const currentDigest = appDigestMatch?.[1] || '';
-  if (request.action !== 'close') {
-    await stopStalePanels(currentDigest);
-  }
+  await stopStalePanels(currentDigest);
 
   const folder = join(cache, 'requests');
   await mkdir(folder, { recursive: true, mode: 0o700 });

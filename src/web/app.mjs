@@ -182,26 +182,66 @@ function createClientReporter() {
 function connectHotReload(reporter) {
   if (typeof EventSource !== "function") return null;
   const knownBootId = globalThis.__ALMA_MAGPIE_BOOT__?.bootId || "";
-  const params = new URLSearchParams({
-    kind: reporter.kind,
-    clientId: reporter.clientId,
-    visible: isPageVisible() ? "1" : "0",
-  });
-  const es = new EventSource(`/api/events?${params.toString()}`);
-  es.addEventListener("init", (ev) => {
-    try {
-      const payload = JSON.parse(ev.data || "{}");
-      if (knownBootId && payload.bootId && payload.bootId !== knownBootId) {
-        window.location.reload();
-        return;
-      }
-    } catch (_) { /* ignore malformed init */ }
-    reporter.reportVisibility(true);
-  });
-  es.addEventListener("reload", () => {
-    window.location.reload();
-  });
-  return es;
+  const token = globalThis.__ALMA_MAGPIE_BOOT__?.token || "";
+  let closed = false;
+  let activeEs = null;
+  let retryTimer = null;
+
+  const open = () => {
+    if (closed) return;
+    const params = new URLSearchParams({
+      kind: reporter.kind,
+      clientId: reporter.clientId,
+      visible: isPageVisible() ? "1" : "0",
+      ...(token ? { token } : {}),
+    });
+    const es = new EventSource(`/api/events?${params.toString()}`);
+    activeEs = es;
+    es.addEventListener("init", (ev) => {
+      try {
+        const payload = JSON.parse(ev.data || "{}");
+        if (knownBootId && payload.bootId && payload.bootId !== knownBootId) {
+          window.location.reload();
+          return;
+        }
+      } catch (_) { /* ignore malformed init */ }
+      reporter.reportVisibility(true);
+    });
+    es.addEventListener("reload", () => {
+      window.location.reload();
+    });
+    es.addEventListener("error", () => {
+      if (activeEs !== es) return;
+      try { es.close(); } catch (_) {}
+      activeEs = null;
+      if (closed || retryTimer) return;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        open();
+      }, 1500);
+    });
+  };
+
+  const shutdown = () => {
+    closed = true;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (activeEs) {
+      try { activeEs.close(); } catch (_) {}
+      activeEs = null;
+    }
+  };
+  if (typeof window?.addEventListener === "function") {
+    window.addEventListener("pagehide", shutdown);
+    window.addEventListener("beforeunload", shutdown);
+  }
+
+  open();
+  return {
+    close: shutdown,
+  };
 }
 
 async function main() {

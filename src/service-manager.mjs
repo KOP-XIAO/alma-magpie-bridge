@@ -207,8 +207,9 @@ export async function getLaunchAgentInfoAsync() {
 }
 
 export function isTcpPortListening(host, port) {
+  const cleanHost = String(host || "127.0.0.1").trim().replace(/^\[|\]$/g, "") || "127.0.0.1";
   return new Promise((resolve) => {
-    const sock = net.createConnection({ host, port });
+    const sock = net.createConnection({ host: cleanHost, port });
     const done = (listening) => {
       sock.removeAllListeners();
       sock.destroy();
@@ -252,7 +253,9 @@ export async function installLaunchAgent({
   fs.mkdirSync(path.dirname(plistPath), { recursive: true });
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
 
+  const cleanHost = String(host || "127.0.0.1").trim().replace(/^\[|\]$/g, "") || "127.0.0.1";
   const progArgs = [nodeBin, selfBin, "start", "--port", String(port), "--mod-dir", modDir];
+  if (cleanHost !== "127.0.0.1") progArgs.push("--host", cleanHost);
   if (demo) progArgs.push("--demo");
   if (magpieUrl) progArgs.push("--magpie-url", magpieUrl);
 

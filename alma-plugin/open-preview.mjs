@@ -385,7 +385,7 @@ async function revealDock(run) {
   try {
     const tree = await run(readToolbar, { timeout: 2500 });
     if (dockVisible(tree)) return { docked: true, tree };
-    const buttons = [...tree.matchAll(/^\s*(e\d+)\s+AXButton "(?:Browser|浏览器)"\s*$/gm)];
+    const buttons = [...tree.matchAll(/^\s*(e\d+)\s+AXButton "(?:Browser|浏览器)"(?:\s+\[[^\]]+\])*\s*$/gm)];
     if (buttons.length !== 1) return { docked: false, tree };
     await run(['cu', 'click', buttons[0][1], '--strategy=ax'], { timeout: 2500 });
     for (let attempt = 0; attempt < 4; attempt++) {

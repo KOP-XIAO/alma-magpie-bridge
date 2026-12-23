@@ -58,13 +58,18 @@ function compareSemver(a, b) {
   return 0;
 }
 
+function formatHostForUrl(host) {
+  const h = String(host || "").replace(/^\[|\]$/g, "");
+  return h.includes(":") ? `[${h}]` : h;
+}
+
 function parseLocalBridgeTarget(rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== "http:") return null;
     if (!["127.0.0.1", "localhost", "[::1]", "::1"].includes(u.hostname)) return null;
     return {
-      host: u.hostname === "::1" ? "[::1]" : u.hostname,
+      host: u.hostname.replace(/^\[|\]$/g, ""),
       port: Number(u.port) || 3426,
     };
   } catch {
@@ -452,6 +457,7 @@ export async function activate(context, chooseWindow, services = {}) {
   let pendingPoll;
   let runtimeTask = null;
   let embeddedBridge = null;
+  let embeddedBridgeTarget = "";
   let suppressSettingSync = false;
   const lifetime = new AbortController();
   let sampledUrl;
@@ -474,6 +480,7 @@ export async function activate(context, chooseWindow, services = {}) {
   const autoFilledWorkspaces = new Set();
   const autoFillFailCounts = new Map();
   let autoFillInFlight = false;
+  let autoFillIdleMisses = 0;
   let autoFillBackoffUntil = 0;
   let autoFillDebounceTimer = null;
   let autoFillTimer = null;
@@ -511,6 +518,7 @@ export async function activate(context, chooseWindow, services = {}) {
   const stopEmbeddedBridge = async () => {
     const bridge = embeddedBridge;
     embeddedBridge = null;
+    embeddedBridgeTarget = "";
     if (!bridge) return;
     try { await bridge.close(); } catch (err) {
       logger.warn(`Failed to close embedded Magpie bridge: ${err?.message || err}`);
@@ -564,6 +572,10 @@ export async function activate(context, chooseWindow, services = {}) {
 
     const currentVersion = readPluginVersion();
     const keepStandalone = Boolean(settings.get("almaMagpie.keepBridgeRunning", false)) && process.platform === "darwin";
+    const targetKey = `${target.host}:${target.port}`;
+    if (embeddedBridge && embeddedBridgeTarget && embeddedBridgeTarget !== targetKey) {
+      await stopEmbeddedBridge();
+    }
     const live = await probeBridgeStatus(url);
     if (disposed) return;
 
@@ -654,7 +666,8 @@ export async function activate(context, chooseWindow, services = {}) {
         return;
       }
       embeddedBridge = bridge;
-      logger.info?.(`Embedded Alma Magpie Bridge v${readPluginVersion()} listening at http://${target.host}:${target.port}`);
+      embeddedBridgeTarget = `${target.host}:${target.port}`;
+      logger.info?.(`Embedded Alma Magpie Bridge v${readPluginVersion()} listening at http://${formatHostForUrl(target.host)}:${target.port}`);
     } catch (err) {
       logger.warn(`Embedded Magpie bridge failed to start: ${err?.message || err}`);
     }
@@ -911,8 +924,15 @@ export async function activate(context, chooseWindow, services = {}) {
         attemptedKeys: blockedKeys,
       });
       if (res?.reason === "app_missing") {
+        autoFillIdleMisses = 0;
         autoFillBackoffUntil = Date.now() + 10_000;
+      } else if (res?.reason === "inactive" || res?.reason === "not_blank" || res?.reason === "already_attempted") {
+        autoFillIdleMisses += 1;
+        if (autoFillIdleMisses >= 2) {
+          autoFillBackoffUntil = Date.now() + 10_000;
+        }
       } else if (res?.navigated && res.workspaceKey) {
+        autoFillIdleMisses = 0;
         autoFilledWorkspaces.add(res.workspaceKey);
         autoFillFailCounts.delete(res.workspaceKey);
       }
@@ -930,6 +950,8 @@ export async function activate(context, chooseWindow, services = {}) {
 
   function scheduleAutoFillBlankBrowser(delayMs = 300) {
     if (!autoFillEnabledForEnv || disposed || !isAutoOpenBlankBrowserEnabled()) return;
+    autoFillIdleMisses = 0;
+    autoFillBackoffUntil = 0;
     if (autoFillDebounceTimer) clearTimeout(autoFillDebounceTimer);
     autoFillDebounceTimer = setTimeout(() => {
       autoFillDebounceTimer = null;
@@ -1136,6 +1158,13 @@ export async function activate(context, chooseWindow, services = {}) {
               ? { ...pluginMeta.settings }
               : {};
           try {
+            const reachRes = await fetch(REPO_URL, {
+              method: "HEAD",
+              signal: AbortSignal.timeout(8_000),
+            });
+            if (!reachRes || (!reachRes.ok && reachRes.status >= 400)) {
+              throw new Error(`GitHub repository check failed (${reachRes?.status ?? "unreachable"})`);
+            }
             if (!disposed) {
               ui.showNotification(`Updating Alma Magpie Bridge to v${remote.version} (linking GitHub source)…`, { type: "info" });
             }

@@ -325,6 +325,7 @@ function runPopoverBinary(binPath, payload, { signal } = {}) {
     });
 
     try {
+      child.stdin?.on("error", () => {});
       child.stdin?.end(JSON.stringify(payload));
     } catch (err) {
       if (!settled) {

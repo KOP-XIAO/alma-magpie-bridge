@@ -819,8 +819,13 @@ test("bridge server tracks sidebar client lifecycle via SSE and /api/client-stat
     await floatingSse.readUntil((s) => s.includes("event: init"));
     assert.equal((await (await fetch(`${base}/api/status`)).json()).sidebarActive, false);
 
-    // Sidebar client connecting visibly flips sidebarActive -> true and broadcasts event: sidebar
-    const sidebar1 = await openSse("?kind=sidebar&clientId=s1&visible=1");
+    // Sidebar client connecting visibly WITH valid token flips sidebarActive -> true and broadcasts event: sidebar
+    const spoofedSidebar = await openSse("?kind=sidebar&clientId=spoof&visible=1");
+    t.after(() => spoofedSidebar.close());
+    await spoofedSidebar.readUntil((s) => s.includes("event: init"));
+    assert.equal((await (await fetch(`${base}/api/status`)).json()).sidebarActive, false);
+
+    const sidebar1 = await openSse(`?kind=sidebar&clientId=s1&visible=1&token=${encodeURIComponent(bridge.sessionToken)}`);
     t.after(() => sidebar1.close());
     await sidebar1.readUntil((s) => s.includes("event: init"));
     const onChunk = await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":true'));
@@ -837,7 +842,7 @@ test("bridge server tracks sidebar client lifecycle via SSE and /api/client-stat
     assert.equal((await (await postClientState({ clientId: "s1", kind: "sidebar", visible: false })).json()).sidebarActive, false);
     await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":false'));
 
-    const sidebar2 = await openSse("?kind=sidebar&clientId=s2&visible=1");
+    const sidebar2 = await openSse(`?kind=sidebar&clientId=s2&visible=1&token=${encodeURIComponent(bridge.sessionToken)}`);
     t.after(() => sidebar2.close());
     await sidebar2.readUntil((s) => s.includes("event: init"));
     await observer.readUntil((s) => s.includes("event: sidebar") && s.includes('"active":true'));
@@ -973,5 +978,199 @@ test("v0.17.0 parity: writefile enforces 0600 + CAS on .gw-auth files and probe 
   } finally {
     await bridge.close();
     serveTrace = false;
+  }
+});
+
+test("v0.8.4 security: .gw-auth rejects arbitrary curl directives, /api/events checks Sec-Fetch-Site/cap/TTL, /api/exec aborts on disconnect", async (t) => {
+  const appHome = fs.mkdtempSync(path.join(os.tmpdir(), "alma-magpie-sec-084-"));
+  const modDir = path.join(appHome, "mods", "routing");
+  fs.mkdirSync(path.join(appHome, "data", "routing"), { recursive: true });
+  fs.mkdirSync(modDir, { recursive: true });
+  fs.writeFileSync(path.join(modDir, "main.js"), 'import { View } from "gpui-kit"; export default class Routing extends View {}');
+  t.after(() => fs.rmSync(appHome, { recursive: true, force: true }));
+
+  // Slow mock gateway so /api/exec curl long-poll stays open until aborted
+  let slowReqClosed = false;
+  const slowServer = http.createServer((req, res) => {
+    if (req.url?.startsWith("/v1/magpie/trace")) {
+      req.on("close", () => { slowReqClosed = true; });
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end('{"object":"trace","routes":[]}');
+        }
+      }, 5000);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => slowServer.close(() => resolve())));
+  const slowPort = slowServer.address().port;
+
+  const bridge = createBridgeServer({
+    port: 0,
+    modDir,
+    demo: false,
+    statusProbe: false,
+    maxSseClients: 4,
+    sidebarClientTtlMs: 1000,
+  });
+  const addr = await bridge.listen();
+  const base = `http://${addr.host}:${addr.port}`;
+  const openCtrls = [];
+  t.after(() => { for (const c of openCtrls) c.abort(); });
+
+  try {
+    // 1. Arbitrary directives rejected on /api/writefile
+    const authFile = `${appHome}/data/routing/.gw-auth-bad.curl`;
+    const badWrite = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: authFile, content: 'output = "/tmp/pwn"\nheader = "Authorization: Bearer x"\n' }),
+    });
+    assert.equal(badWrite.status, 403);
+
+    // 2. Empty wipe and valid Bearer header accepted on /api/writefile
+    const okWrite = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: authFile, content: 'header = "Authorization: Bearer good-tok"\n' }),
+    });
+    assert.equal(okWrite.status, 200);
+    const wipeWrite = await fetch(`${base}/api/writefile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ path: authFile, content: "" }),
+    });
+    assert.equal(wipeWrite.status, 200);
+
+    // 3. Defense-in-depth: pre-tampered .gw-auth file rejected by /api/exec
+    fs.writeFileSync(path.join(appHome, "data", "routing", ".gw-auth-tampered.curl"), 'url = "http://127.0.0.1:1/"\n', { mode: 0o600 });
+    const badExec = await fetch(`${base}/api/exec`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({
+        cmd: "curl",
+        args: ["-sS", "-K", `${appHome}/data/routing/.gw-auth-tampered.curl`, "--", `http://127.0.0.1:${slowPort}/v1/magpie/trace`],
+      }),
+    });
+    assert.equal(badExec.status, 403);
+
+    // 4. Cross-site Sec-Fetch-Site rejected on /api/events
+    const crossSite = await fetch(`${base}/api/events`, { headers: { "Sec-Fetch-Site": "cross-site" } });
+    assert.equal(crossSite.status, 403);
+
+    // 5. Socket-less sidebarClients TTL automatically expires via background prune timer
+    const postState = await fetch(`${base}/api/client-state`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      body: JSON.stringify({ clientId: "orphan-1", kind: "sidebar", visible: true }),
+    });
+    assert.equal((await postState.json()).sidebarActive, true);
+    const obsCtrl = new AbortController();
+    openCtrls.push(obsCtrl);
+    const obsRes = await fetch(`${base}/api/events`, { signal: obsCtrl.signal });
+    const reader = obsRes.body.getReader();
+    const dec = new TextDecoder();
+    let seenFalse = false;
+    const deadline = Date.now() + 3000;
+    let buf = "";
+    while (Date.now() < deadline && !seenFalse) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      if (buf.includes("event: sidebar") && buf.includes('"active":false')) seenFalse = true;
+    }
+    assert.equal(seenFalse, true, "orphan socket-less sidebar entry must expire automatically");
+    obsCtrl.abort();
+    await reader.cancel().catch(() => {});
+
+    // 6. SSE connection cap returns 429
+    const streams = [];
+    for (let i = 0; i < 4; i += 1) {
+      const c = new AbortController();
+      openCtrls.push(c);
+      const r = await fetch(`${base}/api/events`, { signal: c.signal });
+      assert.equal(r.status, 200);
+      streams.push(r);
+    }
+    const capped = await fetch(`${base}/api/events`);
+    assert.equal(capped.status, 429);
+    for (const c of openCtrls) c.abort();
+
+    // 7. /api/exec aborts child curl when HTTP response disconnects (res.on("close"))
+    const execCtrl = new AbortController();
+    const execPromise = fetch(`${base}/api/exec`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Alma-Magpie-Token": bridge.sessionToken },
+      signal: execCtrl.signal,
+      body: JSON.stringify({
+        cmd: "curl",
+        args: ["-sS", "--max-time", "10", "--", `http://127.0.0.1:${slowPort}/v1/magpie/trace`],
+      }),
+    }).catch(() => null);
+    await delay(200);
+    execCtrl.abort();
+    await execPromise;
+    let closedInTime = false;
+    for (let i = 0; i < 20; i += 1) {
+      if (slowReqClosed) { closedInTime = true; break; }
+      await delay(50);
+    }
+    assert.equal(closedInTime, true, "POST /api/exec must abort spawned curl promptly on client disconnect");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("v0.8.4 probeMagpieOnce supports multi-gateway config.json and loopback/HTTPS Bearer auth only", async (t) => {
+  const modDir = createTestModDir(t);
+  let seenAuth = null;
+  const mockGw = http.createServer((req, res) => {
+    seenAuth = req.headers.authorization || "";
+    if (req.url?.startsWith("/v1/magpie/trace")) {
+      res.writeHead(seenAuth === "Bearer gw-secret" ? 200 : 401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ object: "trace", routes: [{ id: "r1", done: false }] }));
+      return;
+    }
+    if (req.url?.startsWith("/v1/magpie/quotas")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ object: "list", data: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockGw.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => mockGw.close(() => resolve())));
+  const gwPort = mockGw.address().port;
+
+  fs.writeFileSync(path.join(modDir, "config.json"), JSON.stringify({
+    activeGatewayId: "gw-auth",
+    gateways: [
+      { id: "local", name: "Local" },
+      { id: "gw-auth", name: "AuthGW", baseUrl: `http://127.0.0.1:${gwPort}`, apiKey: "gw-secret" },
+    ],
+  }));
+
+  const bridge = createBridgeServer({ port: 0, modDir, demo: false, statusProbe: true, probeIntervalMs: 200 });
+  const addr = await bridge.listen();
+  const base = `http://${addr.host}:${addr.port}`;
+  try {
+    let rs = null;
+    for (let i = 0; i < 40; i += 1) {
+      const s = await (await fetch(`${base}/api/status`)).json();
+      if (s.shared?.["routing.status"]?.offline === false) {
+        rs = s.shared["routing.status"];
+        break;
+      }
+      await delay(50);
+    }
+    assert.equal(seenAuth, "Bearer gw-secret");
+    assert.deepEqual(rs, { offline: false, active: 1, recentErr: false, lowQuota: false });
+  } finally {
+    await bridge.close();
   }
 });

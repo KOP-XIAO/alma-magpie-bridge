@@ -663,3 +663,26 @@ test("gpui-kit.mjs supports font_family and font_weight builder methods", () => 
   assert.match(container.root.style.fontFamily, /^"JetBrains Mono"/);
   assert.equal(container.root.style.fontWeight, "500");
 });
+
+test("patchOne clears stroke-linecap/linejoin on stroke->fill and disconnects nested ResizeObservers on removal", () => {
+  const doc = makeMockDoc();
+  const strokePath = PathBuilder.stroke(2).move_to(0, 0).line_to(10, 10).build();
+  const fillPath = PathBuilder.fill().add_polygon([[0, 0], [10, 0], [5, 10]], true).build();
+  const el = patchOne(null, paint_path(strokePath, "#112233"), {}, doc, null);
+  const pathEl = el.firstElementChild;
+  assert.equal(pathEl.getAttribute("stroke-linecap"), "round");
+  assert.equal(pathEl.getAttribute("stroke-linejoin"), "round");
+  patchOne(el, paint_path(fillPath, "#445566"), {}, doc, null);
+  assert.equal(pathEl.getAttribute("stroke-linecap"), null);
+  assert.equal(pathEl.getAttribute("stroke-linejoin"), null);
+
+  let disconnected = 0;
+  const parent = patchOne(null, v_flex().id("root").child(
+    v_flex().id("stage-card").child(div().id("stage").child("ok")),
+  ), {}, doc, null);
+  const stageEl = parent.childNodes[0].childNodes[0];
+  stageEl.__gpuiResizeObserver = { disconnect() { disconnected += 1; } };
+  patchOne(parent, v_flex().id("root"), {}, doc, null);
+  assert.equal(disconnected, 1);
+  assert.equal(stageEl.__gpuiResizeObserver, undefined);
+});

@@ -443,6 +443,7 @@ if (typeof globalThis !== "undefined") {
 // --- Asset SVG cache & Keyed DOM Renderer / Patcher -------------------------
 
 const svgCache = new Map();
+const svgTemplateCache = new Map();
 const svgPending = new Map();
 let activeSchedulePatch = null;
 
@@ -455,17 +456,41 @@ function loadSvgMarkup(url) {
   if (svgCache.has(url)) return svgCache.get(url);
   if (typeof fetch !== "function" || svgPending.has(url)) return null;
   const p = fetch(url)
-    .then((res) => (res.ok ? res.text() : ""))
-    .catch(() => "")
-    .then((raw) => {
+    .then((res) => {
+      if (res.status === 404) return { cache: true, text: "" };
+      if (!res.ok) return { cache: false, text: null };
+      return res.text().then((text) => ({ cache: true, text }));
+    })
+    .catch(() => ({ cache: false, text: null }))
+    .then(({ cache, text }) => {
       svgPending.delete(url);
+      if (!cache || text === null) return;
       // Strip script tags defensively from SVGs
-      const safe = String(raw || "").replace(/<script[\s\S]*?<\/script>/gi, "").trim();
+      const safe = String(text).replace(/<script[\s\S]*?<\/script>/gi, "").trim();
       svgCache.set(url, safe);
+      svgTemplateCache.delete(url);
       if (safe && typeof activeSchedulePatch === "function") activeSchedulePatch();
     });
   svgPending.set(url, p);
   return null;
+}
+
+function normalizeSvgElement(svgEl) {
+  svgEl.removeAttribute("width");
+  svgEl.removeAttribute("height");
+  svgEl.style.width = "100%";
+  svgEl.style.height = "100%";
+  svgEl.style.display = "block";
+  if (!svgEl.hasAttribute("fill")) {
+    svgEl.setAttribute("fill", "currentColor");
+  }
+  for (const shape of svgEl.querySelectorAll("*")) {
+    const f = (shape.getAttribute("fill") || "").trim().toLowerCase();
+    if (f === "#000" || f === "#000000" || f === "black") shape.setAttribute("fill", "currentColor");
+    const s = (shape.getAttribute("stroke") || "").trim().toLowerCase();
+    if (s === "#000" || s === "#000000" || s === "black") shape.setAttribute("stroke", "currentColor");
+  }
+  return svgEl;
 }
 
 function injectSvg(el, assetPath) {
@@ -475,27 +500,31 @@ function injectSvg(el, assetPath) {
   if (markup === null) return;
   el.__svgAppliedUrl = url;
   if (!markup) {
-    el.innerHTML = "";
+    if (typeof el.replaceChildren === "function") el.replaceChildren();
+    else el.innerHTML = "";
+    return;
+  }
+  const ownerDoc = el.ownerDocument || (typeof document !== "undefined" ? document : null);
+  if (typeof el.replaceChildren === "function" && typeof ownerDoc?.createElement === "function") {
+    let template = svgTemplateCache.get(url);
+    if (!template) {
+      const box = ownerDoc.createElement("div");
+      box.innerHTML = markup;
+      const svgEl = box.querySelector?.("svg");
+      if (svgEl && typeof svgEl.cloneNode === "function") {
+        template = normalizeSvgElement(svgEl);
+        svgTemplateCache.set(url, template);
+      } else {
+        el.innerHTML = markup;
+        return;
+      }
+    }
+    el.replaceChildren(template.cloneNode(true));
     return;
   }
   el.innerHTML = markup;
-  const svgEl = el.querySelector("svg");
-  if (svgEl) {
-    svgEl.removeAttribute("width");
-    svgEl.removeAttribute("height");
-    svgEl.style.width = "100%";
-    svgEl.style.height = "100%";
-    svgEl.style.display = "block";
-    if (!svgEl.hasAttribute("fill")) {
-      svgEl.setAttribute("fill", "currentColor");
-    }
-    for (const shape of svgEl.querySelectorAll("*")) {
-      const f = (shape.getAttribute("fill") || "").trim().toLowerCase();
-      if (f === "#000" || f === "#000000" || f === "black") shape.setAttribute("fill", "currentColor");
-      const s = (shape.getAttribute("stroke") || "").trim().toLowerCase();
-      if (s === "#000" || s === "#000000" || s === "black") shape.setAttribute("stroke", "currentColor");
-    }
-  }
+  const svgEl = el.querySelector?.("svg");
+  if (svgEl) normalizeSvgElement(svgEl);
 }
 
 function ensureTooltipController(doc) {
@@ -837,7 +866,7 @@ function patchChildList(parentEl, rawChildren, cx, doc, tipCtrl) {
 
   for (const oldChild of existingPool) {
     if (!used.has(oldChild)) {
-      if (oldChild.nodeType === 1) oldChild.__gpuiResizeObserver?.disconnect?.();
+      disconnectSubtreeObservers(oldChild);
       oldChild.remove();
     }
   }
@@ -850,6 +879,20 @@ function patchChildList(parentEl, rawChildren, cx, doc, tipCtrl) {
     }
   }
   annotateSemanticRoles(parentEl, newChildren, renderedNodes);
+}
+
+function disconnectSubtreeObservers(node) {
+  if (!node || node.nodeType !== 1) return;
+  if (node.__gpuiResizeObserver) {
+    node.__gpuiResizeObserver.disconnect?.();
+    delete node.__gpuiResizeObserver;
+  }
+  const kids = node.childNodes;
+  if (kids) {
+    for (let i = 0; i < kids.length; i += 1) {
+      disconnectSubtreeObservers(kids[i]);
+    }
+  }
 }
 
 const CHILD_ROLES = new Set(["quota-title", "req-agent", "req-account", "req-badge", "req-label", "req-time"]);
@@ -1022,6 +1065,8 @@ export function patchOne(existing, vnodeInput, cx, doc = document, tipCtrl = nul
       if (pathEl.getAttribute("fill") !== color) pathEl.setAttribute("fill", color);
       if (pathEl.getAttribute("stroke") !== "none") pathEl.setAttribute("stroke", "none");
       if (pathEl.getAttribute("stroke-width") !== null) pathEl.removeAttribute("stroke-width");
+      if (pathEl.getAttribute("stroke-linecap") !== null) pathEl.removeAttribute("stroke-linecap");
+      if (pathEl.getAttribute("stroke-linejoin") !== null) pathEl.removeAttribute("stroke-linejoin");
     } else {
       if (pathEl.getAttribute("fill") !== "none") pathEl.setAttribute("fill", "none");
       if (pathEl.getAttribute("stroke") !== color) pathEl.setAttribute("stroke", color);

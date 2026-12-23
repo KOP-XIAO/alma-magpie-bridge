@@ -36,6 +36,19 @@ function readPackageVersion() {
   }
 }
 
+function formatHostForUrl(host) {
+  const h = String(host || "127.0.0.1").trim().replace(/^\[|\]$/g, "") || "127.0.0.1";
+  return h.includes(":") ? `[${h}]` : h;
+}
+
+function normalizeLoopbackHost(raw) {
+  const h = String(raw || "127.0.0.1").trim().replace(/^\[|\]$/g, "") || "127.0.0.1";
+  if (h !== "127.0.0.1" && h !== "localhost" && h !== "::1") {
+    throw new Error(`--host must be loopback (127.0.0.1, localhost, or ::1); got: ${raw}`);
+  }
+  return h;
+}
+
 function parseFlags(argv) {
   const flags = {
     port: 3426,
@@ -53,6 +66,7 @@ function parseFlags(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--port" || a === "-p") flags.port = Number(argv[++i]) || 3426;
+    else if (a === "--host") flags.host = normalizeLoopbackHost(argv[++i]);
     else if (a === "--mod-dir") flags.modDir = argv[++i] || "";
     else if (a === "--magpie-url") flags.magpieUrl = argv[++i] || "";
     else if (a === "--repo") flags.repo = argv[++i] || flags.repo;
@@ -120,7 +134,7 @@ async function cmdStart(flags) {
     magpieBaseUrl: flags.magpieUrl,
   });
   const addr = await bridge.listen();
-  const url = `http://${addr.host}:${addr.port}${flags.demo ? "/?demo=1" : ""}`;
+  const url = `http://${formatHostForUrl(addr.host)}:${addr.port}${flags.demo ? "/?demo=1" : ""}`;
   console.log(`alma-magpie-bridge listening at ${url}`);
   console.log(`Watching mod: ${bridge.modDir}`);
   console.log(`Open in Alma Preview: alma-magpie open --port ${addr.port}${flags.demo ? " --demo" : ""}`);
@@ -136,7 +150,7 @@ async function cmdStart(flags) {
 
 async function cmdOpen(flags, pip) {
   try {
-    const hint = await openPreview(`http://${flags.host}:${flags.port}`, { pip, demo: flags.demo });
+    const hint = await openPreview(`http://${formatHostForUrl(flags.host)}:${flags.port}`, { pip, demo: flags.demo });
     if (hint) console.warn(hint);
   } catch (err) {
     console.error(`Could not open Magpie in Alma: ${err.message}`);
@@ -145,7 +159,7 @@ async function cmdOpen(flags, pip) {
 }
 
 async function cmdStatus(flags) {
-  const url = `http://${flags.host}:${flags.port}/api/status`;
+  const url = `http://${formatHostForUrl(flags.host)}:${flags.port}/api/status`;
   try {
     const res = await fetch(url);
     const data = await res.json();

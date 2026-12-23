@@ -20,6 +20,7 @@ const {
   resolveModLocation,
   rewriteModImports,
   validateExecRequest,
+  validateGatewayAuthCurlContent,
   validateReadFilePath,
   validateWriteFilePath,
 } = await importLocalVersioned("./host-guard.mjs");
@@ -187,13 +188,28 @@ function runSpawnedCommand(bin, args, timeoutMs, abortSignal) {
     const stdoutChunks = [];
     const stderrChunks = [];
     let settled = false;
+    let killTimer = null;
     let totalBytes = 0;
     const maxBytes = 8 * 1024 * 1024;
+
+    const terminateChild = () => {
+      try { child.kill("SIGTERM"); } catch (_) { /* ignore */ }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch (_) { /* ignore */ }
+        }, 1500);
+        killTimer.unref?.();
+      }
+    };
 
     const finish = (code, extraErr = "") => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = Buffer.concat(stderrChunks).toString("utf8") + extraErr;
@@ -201,7 +217,7 @@ function runSpawnedCommand(bin, args, timeoutMs, abortSignal) {
     };
 
     const onAbort = () => {
-      try { child.kill("SIGTERM"); } catch (_) { /* ignore */ }
+      terminateChild();
       finish(1, "\nRequest aborted");
     };
     if (abortSignal) {
@@ -213,7 +229,7 @@ function runSpawnedCommand(bin, args, timeoutMs, abortSignal) {
     }
 
     const timer = setTimeout(() => {
-      try { child.kill("SIGTERM"); } catch (_) { /* ignore */ }
+      terminateChild();
       finish(124, "\nCommand timed out");
     }, Math.max(1000, Number(timeoutMs) || 30000));
 
@@ -247,6 +263,7 @@ export function createBridgeServer(options = {}) {
 
   const shared = new Map();
   const sseClients = new Set();
+  const maxSseClients = Math.max(4, Number(options.maxSseClients) || 32);
   const sidebarClientTtlMs = Math.max(1000, Number(options.sidebarClientTtlMs) || 30_000);
   // Map<string, { visible: boolean, updatedAt: number, sockets: Set<http.ServerResponse> }>
   const sidebarClients = new Map();
@@ -259,9 +276,10 @@ export function createBridgeServer(options = {}) {
   let watcher = null;
   let reloadTimer = null;
   let probeTimer = null;
+  let sidebarPruneTimer = null;
   let probeInFlight = null;
   let lastClientSharedAt = 0;
-  let lastProbeTarget = "";
+  let lastProbeTargetKey = "";
   let lastQuotaProbeAt = 0;
   let cachedLowQuota = false;
 
@@ -309,15 +327,39 @@ export function createBridgeServer(options = {}) {
     }
   };
 
-  const resolveProbeTargetUrl = async () => {
+  const allowBearerForUrl = (urlStr, rawKey) => {
+    const key = typeof rawKey === "string" ? rawKey.trim() : "";
+    if (!key) return "";
+    if (urlStr.startsWith("https://") || isLoopbackOrigin(urlStr)) return key;
+    return "";
+  };
+
+  const resolveProbeTarget = async () => {
     if (magpieBaseUrl) {
-      return normalizeProbeUrl(magpieBaseUrl) || "http://127.0.0.1:3425";
+      const url = normalizeProbeUrl(magpieBaseUrl) || "http://127.0.0.1:3425";
+      return { url, apiKey: "" };
     }
+    let localApiKey = "";
     try {
       const cfgRaw = await fs.promises.readFile(path.join(modDir, "config.json"), "utf8");
       const cfg = JSON.parse(String(cfgRaw).replace(/^\uFEFF/, ""));
-      const fromCfg = normalizeProbeUrl(cfg?.baseUrl);
-      if (fromCfg) return fromCfg;
+      if (Array.isArray(cfg?.gateways) && cfg.gateways.length > 0) {
+        const wantedId = String(cfg.activeGateway || cfg.activeGatewayId || "").trim();
+        const activeGw = (wantedId ? cfg.gateways.find((g) => g && String(g.id || "") === wantedId) : null)
+          || cfg.gateways.find((g) => g && g.id === "local")
+          || cfg.gateways[0];
+        const gwUrl = normalizeProbeUrl(activeGw?.baseUrl);
+        if (gwUrl) {
+          return { url: gwUrl, apiKey: allowBearerForUrl(gwUrl, activeGw?.apiKey) };
+        }
+        localApiKey = activeGw?.apiKey || cfg?.apiKey || "";
+      } else {
+        const fromCfg = normalizeProbeUrl(cfg?.baseUrl);
+        if (fromCfg) {
+          return { url: fromCfg, apiKey: allowBearerForUrl(fromCfg, cfg?.apiKey) };
+        }
+        localApiKey = cfg?.apiKey || "";
+      }
     } catch (_) { /* optional config.json */ }
 
     try {
@@ -325,19 +367,23 @@ export function createBridgeServer(options = {}) {
       const gw = JSON.parse(String(gwRaw).replace(/^\uFEFF/, ""));
       if (gw && typeof gw === "object") {
         const direct = normalizeProbeUrl(gw.url);
-        if (direct && isLoopbackOrigin(direct)) return direct;
+        if (direct && isLoopbackOrigin(direct)) {
+          return { url: direct, apiKey: allowBearerForUrl(direct, localApiKey) };
+        }
         const port = Number(gw.port);
         if (Number.isInteger(port) && port > 0 && port <= 65535) {
           let h = String(gw.addr || gw.host || "127.0.0.1").trim();
           if (!h || h === "0.0.0.0" || h === "::" || h === "[::]") h = "127.0.0.1";
           if (h.includes(":") && !h.startsWith("[")) h = `[${h}]`;
           const candidate = `http://${h}:${port}`;
-          if (isLoopbackOrigin(candidate)) return candidate;
+          if (isLoopbackOrigin(candidate)) {
+            return { url: candidate, apiKey: allowBearerForUrl(candidate, localApiKey) };
+          }
         }
       }
     } catch (_) { /* optional gateway.json */ }
 
-    return "http://127.0.0.1:3425";
+    return { url: "http://127.0.0.1:3425", apiKey: allowBearerForUrl("http://127.0.0.1:3425", localApiKey) };
   };
 
   const hasLowQuotaInPayload = (payload) => {
@@ -382,21 +428,25 @@ export function createBridgeServer(options = {}) {
 
     probeInFlight = (async () => {
       try {
-        const target = await resolveProbeTargetUrl();
-        if (target !== lastProbeTarget) {
-          lastProbeTarget = target;
+        const { url: target, apiKey } = await resolveProbeTarget();
+        const targetKey = `${target}|${Boolean(apiKey)}`;
+        if (targetKey !== lastProbeTargetKey) {
+          lastProbeTargetKey = targetKey;
           lastQuotaProbeAt = 0;
           cachedLowQuota = false;
         }
+        const authHeaders = apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined;
         let next = { offline: true, active: 0, recentErr: false, lowQuota: false };
         try {
           const traceRes = await fetch(`${target}/v1/magpie/trace?after=0`, {
+            headers: authHeaders,
             signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
           });
           let traceOk = traceRes.ok;
           let d = traceOk ? await traceRes.json().catch(() => null) : null;
           if (!traceOk && traceRes.status === 403) {
             const snapRes = await fetch(`${target}/v1/magpie/route-events/snapshot`, {
+              headers: authHeaders,
               signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
             });
             if (snapRes.ok) {
@@ -419,6 +469,7 @@ export function createBridgeServer(options = {}) {
             if (now - lastQuotaProbeAt >= quotaProbeIntervalMs) {
               try {
                 const qRes = await fetch(`${target}/v1/magpie/quotas?kept=1`, {
+                  headers: authHeaders,
                   signal: AbortSignal.any([serverAbort.signal, AbortSignal.timeout(2500)]),
                 });
                 if (qRes.ok) {
@@ -478,6 +529,14 @@ export function createBridgeServer(options = {}) {
     if (originHdr !== undefined && !isLoopbackOrigin(originHdr)) {
       sendJson(res, 403, { error: "Non-loopback Origin header rejected" });
       return;
+    }
+    const fetchSiteHdr = req.headers["sec-fetch-site"];
+    if (fetchSiteHdr !== undefined) {
+      const site = String(fetchSiteHdr).trim().toLowerCase();
+      if (site && site !== "same-origin" && site !== "same-site" && site !== "none") {
+        sendJson(res, 403, { error: "Cross-site request rejected" });
+        return;
+      }
     }
 
     const reqUrl = new URL(req.url || "/", `http://${hostHdr || "127.0.0.1"}`);
@@ -656,6 +715,10 @@ export function createBridgeServer(options = {}) {
       }
 
       if (req.method === "GET" && pathname === "/api/events") {
+        if (sseClients.size >= maxSseClients) {
+          sendJson(res, 429, { error: "Too many event stream connections" });
+          return;
+        }
         const modVersion = await readModVersionFile(modDir);
         if (req.destroyed || res.destroyed) return;
         const kind = String(reqUrl.searchParams.get("kind") || "").trim().toLowerCase();
@@ -663,7 +726,7 @@ export function createBridgeServer(options = {}) {
         const clientId = rawClientId && rawClientId.length <= 128 ? rawClientId : `sse-${++clientSeq}`;
         const visibleParam = reqUrl.searchParams.get("visible");
         const initialVisible = visibleParam === null ? true : !(visibleParam === "0" || visibleParam === "false");
-        const isSidebarClient = kind === "sidebar";
+        const isSidebarClient = kind === "sidebar" && reqUrl.searchParams.get("token") === sessionToken;
 
         if (isSidebarClient) {
           const existing = sidebarClients.get(clientId);
@@ -828,6 +891,13 @@ export function createBridgeServer(options = {}) {
         const content = String(body.content ?? "");
         const dir = path.dirname(target);
         const isAuthFile = isGatewayAuthCurlFile(path.basename(target));
+        if (isAuthFile) {
+          const authCheck = validateGatewayAuthCurlContent(content);
+          if (!authCheck.ok) {
+            sendJson(res, 403, { error: authCheck.reason });
+            return;
+          }
+        }
         await fs.promises.mkdir(dir, { recursive: true });
         const tmp = path.join(dir, `.${path.basename(target)}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`);
         try {
@@ -893,12 +963,42 @@ export function createBridgeServer(options = {}) {
           }
           return;
         }
+        if (check.bin === "curl") {
+          for (let i = 0; i < check.args.length; i += 1) {
+            const a = check.args[i];
+            if (a === "--") break;
+            let cfgPath = "";
+            if (a === "-K" || a === "--config") cfgPath = check.args[i + 1] || "";
+            else if (a.startsWith("--config=")) cfgPath = a.slice("--config=".length);
+            if (!cfgPath) continue;
+            try {
+              const cfgRaw = await fs.promises.readFile(cfgPath, "utf8");
+              const cfgCheck = validateGatewayAuthCurlContent(cfgRaw);
+              if (!cfgCheck.ok) {
+                sendJson(res, 403, { error: cfgCheck.reason, code: 1, stdout: "", stderr: cfgCheck.reason });
+                return;
+              }
+            } catch (err) {
+              if (err?.code !== "ENOENT") {
+                const reason = `Failed to verify curl config: ${err?.message || err}`;
+                sendJson(res, 403, { error: reason, code: 1, stdout: "", stderr: reason });
+                return;
+              }
+            }
+          }
+        }
         const abortController = new AbortController();
-        req.on("close", () => {
+        const onResClose = () => {
           if (!res.writableEnded) abortController.abort();
-        });
+        };
+        res.on("close", onResClose);
         const timeout = body?.opts?.timeout || 30000;
-        const result = await runSpawnedCommand(check.bin, check.args, timeout, abortController.signal);
+        let result;
+        try {
+          result = await runSpawnedCommand(check.bin, check.args, timeout, abortController.signal);
+        } finally {
+          res.off("close", onResClose);
+        }
         sendJson(res, 200, result);
         return;
       }
@@ -965,6 +1065,13 @@ export function createBridgeServer(options = {}) {
         }, probeIntervalMs);
         probeTimer.unref?.();
       }
+      if (!sidebarPruneTimer) {
+        const pruneMs = Math.min(5000, Math.max(250, Math.floor(sidebarClientTtlMs / 2)));
+        sidebarPruneTimer = setInterval(() => {
+          if (sidebarClients.size > 0) syncSidebarActive();
+        }, pruneMs);
+        sidebarPruneTimer.unref?.();
+      }
       const addr = server.address();
       return typeof addr === "object" && addr ? { host: addr.address, port: addr.port } : { host, port: requestedPort };
     },
@@ -974,6 +1081,10 @@ export function createBridgeServer(options = {}) {
       if (probeTimer) {
         clearInterval(probeTimer);
         probeTimer = null;
+      }
+      if (sidebarPruneTimer) {
+        clearInterval(sidebarPruneTimer);
+        sidebarPruneTimer = null;
       }
       if (watcher) {
         try { watcher.close(); } catch (_) { /* ignore */ }

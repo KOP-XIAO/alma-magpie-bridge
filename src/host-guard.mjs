@@ -161,6 +161,20 @@ export function isGatewayAuthCurlFile(fileName) {
 }
 
 /**
+ * Restrict `.gw-auth*.curl` content strictly to either an empty wipe or a single
+ * `header = "Authorization: Bearer ..."` directive so callers cannot sneak
+ * arbitrary curl config flags (`output`, `data`, `url`, `proto`) past `-K`.
+ */
+export function validateGatewayAuthCurlContent(content) {
+  const raw = String(content ?? "");
+  if (raw.trim() === "") return { ok: true };
+  if (/^header = "Authorization: Bearer (?:[^"\\\r\n]|\\[\\"]){1,4096}"\r?\n?$/.test(raw)) {
+    return { ok: true };
+  }
+  return { ok: false, reason: "Invalid gateway auth curl config content" };
+}
+
+/**
  * Restrict writeTextFile access strictly to top-level config.json / config.json.bak
  * or `.gw-auth*.curl` auth files inside modDir or `<appHome>/data/routing/`.
  */
